@@ -26,6 +26,7 @@ export declare class SonosClient {
     private subscribers;
     private logger;
     private bootstrapPromise;
+    private disconnectRequested;
     private connectedPlayerIds;
     constructor(playerIp: string, options?: SonosClientOptions);
     get groups(): SonosGroup[];

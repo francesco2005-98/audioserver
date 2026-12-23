@@ -24,7 +24,8 @@ export declare class CastChannel extends EventEmitter<CastChannelEvents> {
     private handleData;
     private handleMessage;
     private startHeartbeat;
-    private resetPongTimer;
+    private clearPongTimer;
+    private armPongTimer;
     private cleanup;
     private setState;
     private withConnectTimeout;

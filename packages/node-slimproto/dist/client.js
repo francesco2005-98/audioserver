@@ -26,6 +26,7 @@ export class SlimClient {
     _nextMedia = null;
     _autoPlay = false;
     _heartbeatTimer = null;
+    _gainSent = false;
     _heartbeatId = 0;
     heartbeatSentAt = new Map();
     pendingClockSync = new Map();
@@ -209,7 +210,8 @@ export class SlimClient {
         this.signalUpdate();
     }
     async volumeSet(volumeLevel) {
-        if (volumeLevel === this.volumeControl.volume)
+        // Until a gain was sent the stored level is only our default, not the player's.
+        if (this._gainSent && volumeLevel === this.volumeControl.volume)
             return;
         this.volumeControl.volume = volumeLevel;
         await this.sendAudg();
@@ -324,6 +326,7 @@ export class SlimClient {
         });
     }
     async sendAudg() {
+        this._gainSent = true;
         const oldGain = this.volumeControl.oldGain();
         const newGain = this.volumeControl.newGain();
         const payload = Buffer.alloc(18);
@@ -464,7 +467,6 @@ export class SlimClient {
         await this.sendFrame('setd', Buffer.from([0xfe]));
         await this.sendFrame('setd', Buffer.from([0]));
         await this.power(this._powered);
-        await this.volumeSet(this.volumeControl.volume);
         this._connected = true;
         this.startHeartbeat();
         this.signalEvent(EventType.PLAYER_CONNECTED);

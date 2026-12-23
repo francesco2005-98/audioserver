@@ -58,6 +58,7 @@ export declare class DlnaEventSubscriber {
     private readonly localHost;
     private readonly handlers;
     private server?;
+    private serverStarting?;
     private callbackBaseUrl?;
     private readonly subscriptions;
     private readonly sidToKind;
@@ -81,7 +82,9 @@ export declare class DlnaEventSubscriber {
         }>;
     }): Promise<void>;
     dispose(): void;
+    /** Overlapping start() calls share one bind; a second server would never be closed. */
     private ensureServer;
+    private startServer;
     private handleNotify;
     private dispatchNotify;
     private subscribe;

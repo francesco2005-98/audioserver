@@ -99,7 +99,7 @@ export class RtspConnection {
                 }
                 reject(new Error(`RTSP ${method} timed out after ${options.timeoutMs ?? DEFAULT_TIMEOUT_MS}ms`));
             }, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
-            this.queue.push({ resolve, reject, timer });
+            this.queue.push({ resolve, reject, timer, cseq });
         });
         socket.write(this.hap ? this.hap.encrypt(raw) : raw);
         return response;
@@ -112,7 +112,16 @@ export class RtspConnection {
     onData(chunk) {
         let plain = chunk;
         if (this.hap) {
-            plain = this.hap.decrypt(chunk);
+            try {
+                plain = this.hap.decrypt(chunk);
+            }
+            catch (err) {
+                // The channel is desynced for good. Throwing out of the socket handler would
+                // take the process with it; closing tells the caller the session is over.
+                this.socket?.destroy();
+                this.failAll(err instanceof Error ? err : new Error(String(err)));
+                return;
+            }
             if (plain.length === 0) {
                 return; // a partial HAP frame; the session buffers the remainder
             }
@@ -151,7 +160,7 @@ export class RtspConnection {
             }
             const body = Buffer.from(this.buffer.subarray(bodyStart, bodyStart + contentLength));
             this.buffer = this.buffer.subarray(bodyStart + contentLength);
-            const pending = this.queue.shift();
+            const pending = this.takePending(headers.get('cseq'));
             if (pending) {
                 clearTimeout(pending.timer);
                 pending.resolve({
@@ -162,6 +171,23 @@ export class RtspConnection {
                 });
             }
         }
+    }
+    /**
+     * The request a response belongs to. A request that timed out has left the queue, so its
+     * late answer must be dropped instead of being handed to whichever request came next.
+     */
+    takePending(cseqHeader) {
+        const cseq = Number(cseqHeader);
+        if (cseqHeader && Number.isInteger(cseq)) {
+            const index = this.queue.findIndex((entry) => entry.cseq === cseq);
+            if (index >= 0) {
+                return this.queue.splice(index, 1)[0];
+            }
+            if (this.queue.length > 0 && cseq > 0 && cseq < this.queue[0].cseq) {
+                return undefined;
+            }
+        }
+        return this.queue.shift();
     }
     failAll(err) {
         while (this.queue.length > 0) {

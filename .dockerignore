@@ -16,11 +16,12 @@ Dockerfile*
 .prettierrc
 nodemon.json
 
-# Dependencies
-node_modules/
+# Dependencies (the UI and package trees install their own)
+**/node_modules/
 
-# Local build artifacts
+# Local build artifacts. Root only: packages/*/dist is source as far as the image goes.
 dist/
+ui/*/dist/
 # The release bundle is now built before the image, so keep it out of the context.
 *.tgz
 coverage/

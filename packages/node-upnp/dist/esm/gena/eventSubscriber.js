@@ -7,6 +7,7 @@ export class DlnaEventSubscriber {
     localHost;
     handlers;
     server;
+    serverStarting;
     callbackBaseUrl;
     subscriptions = new Map();
     sidToKind = new Map();
@@ -75,10 +76,17 @@ export class DlnaEventSubscriber {
             this.server = undefined;
         }
     }
-    async ensureServer() {
+    /** Overlapping start() calls share one bind; a second server would never be closed. */
+    ensureServer() {
         if (this.server) {
-            return;
+            return Promise.resolve();
         }
+        this.serverStarting ??= this.startServer().finally(() => {
+            this.serverStarting = undefined;
+        });
+        return this.serverStarting;
+    }
+    async startServer() {
         const server = http.createServer((req, res) => this.handleNotify(req, res));
         server.on('error', (err) => {
             this.log?.warn?.('DLNA event callback server error', {
@@ -91,6 +99,10 @@ export class DlnaEventSubscriber {
             // can reach us. Port 0 lets the OS pick a free port.
             server.listen(0, '0.0.0.0', () => resolve());
         });
+        if (this.disposed) {
+            server.close();
+            return;
+        }
         const address = server.address();
         if (!address || typeof address.port !== 'number') {
             server.close();

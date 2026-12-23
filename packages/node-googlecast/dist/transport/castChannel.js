@@ -175,7 +175,7 @@ export class CastChannel extends EventEmitter {
                 });
             }
             else if (heartbeat.type === 'PONG') {
-                this.resetPongTimer();
+                this.clearPongTimer();
             }
         }
         this.emit('message', payload, parsed);
@@ -187,14 +187,20 @@ export class CastChannel extends EventEmitter {
                 return;
             }
             void this.sendJson(Namespaces.HEARTBEAT, 'sender-0', 'receiver-0', { type: 'PING' });
-            this.resetPongTimer();
+            // Pings go out more often than the timeout, so an armed timer must keep running.
+            if (!this.pongTimer) {
+                this.armPongTimer();
+            }
         }, intervalMs);
     }
-    resetPongTimer() {
-        const timeoutMs = this.options.pongTimeoutMs ?? 10000;
+    clearPongTimer() {
         if (this.pongTimer) {
             clearTimeout(this.pongTimer);
+            this.pongTimer = undefined;
         }
+    }
+    armPongTimer() {
+        const timeoutMs = this.options.pongTimeoutMs ?? 10000;
         this.pongTimer = setTimeout(() => {
             const error = new ProtocolError('Heartbeat timeout');
             this.lastError = error;
@@ -205,10 +211,9 @@ export class CastChannel extends EventEmitter {
     cleanup() {
         if (this.pingTimer) {
             clearInterval(this.pingTimer);
+            this.pingTimer = undefined;
         }
-        if (this.pongTimer) {
-            clearTimeout(this.pongTimer);
-        }
+        this.clearPongTimer();
         for (const pending of this.pendingRequests.values()) {
             clearTimeout(pending.timeout);
             pending.reject(new ProtocolError('Connection closed'));
@@ -226,7 +231,11 @@ export class CastChannel extends EventEmitter {
         const timeoutMs = this.options.connectTimeoutMs ?? 10000;
         let timeoutId;
         const timeoutPromise = new Promise((_, reject) => {
-            timeoutId = setTimeout(() => reject(new TimeoutError('Connect timed out')), timeoutMs);
+            timeoutId = setTimeout(() => {
+                reject(new TimeoutError('Connect timed out'));
+                // Otherwise a late handshake would still open a connection nobody owns.
+                this.socket?.destroy();
+            }, timeoutMs);
         });
         try {
             await Promise.race([promise, timeoutPromise]);

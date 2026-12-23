@@ -24,6 +24,9 @@ class SonosNamespace {
         this.listeners.set(id, callback);
         return () => {
             this.listeners.delete(id);
+            // The subscription died with the socket; there is nobody left to tell.
+            if (!this.api.connected)
+                return;
             this.api.sendCommandNoWait(this.namespace, 'unsubscribe', undefined, { [this.eventKey]: id });
         };
     }

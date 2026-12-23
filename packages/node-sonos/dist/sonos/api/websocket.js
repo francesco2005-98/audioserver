@@ -201,6 +201,9 @@ class SonosWebSocketApi {
         if (!ws)
             return;
         ws.removeAllListeners();
+        // Terminating a socket that is still connecting emits 'error'; unheard, that is an
+        // uncaught exception.
+        ws.on('error', () => { });
         if (ws.readyState !== ws_1.default.CLOSED) {
             ws.terminate();
         }

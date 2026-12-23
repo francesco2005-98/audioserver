@@ -76,6 +76,7 @@ export declare class UpnpMediaRenderer {
     private startedAtMs;
     private pausedElapsedSec;
     private readonly subscriptions;
+    private sidCounter;
     private renewTimer?;
     private readonly log?;
     constructor(opts: UpnpMediaRendererOptions);

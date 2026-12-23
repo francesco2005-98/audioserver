@@ -22,11 +22,8 @@ RUN npm config delete proxy \
     && npm ci
 COPY . .
 
-# The build fetches the Admin UI and Player bundles and checks them against this source
-# tree's version. On dev that version is behind the code by design, so the check is waived
-# there and the image carries the newest bundles — which is the point of a dev image.
-# It has to be declared in this stage: ARGs do not cross stages, `.git` is not copied in, so
-# the branch cannot be read here either, and without it every build looks like "not dev".
+# The build compiles the Admin UI and Player from ui/ into public/. The channel has to be
+# declared in this stage as well: ARGs do not cross stages.
 ARG BUILD_CHANNEL
 ENV BUILD_CHANNEL=${BUILD_CHANNEL}
 RUN npm run build
@@ -34,7 +31,8 @@ RUN npm prune --omit=dev
 
 # Stage 2: Build crelay binary
 FROM debian:trixie-slim AS crelay-builder
-ARG CRELAY_REF=master
+# Pinned to a commit so that a rebuild of the same source gives the same binary.
+ARG CRELAY_REF=3f1033bf1bd5dd81ca24fcf4c88cb521f7bdc088
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates \
@@ -50,8 +48,9 @@ WORKDIR /tmp
 COPY native/audioserver-ifaces.c /tmp/audioserver-ifaces.c
 RUN gcc -shared -fPIC -O2 -o /usr/local/lib/libaudioserver-ifaces.so /tmp/audioserver-ifaces.c -ldl
 RUN curl -fsSL "https://github.com/ondrej1024/crelay/archive/${CRELAY_REF}.tar.gz" -o crelay.tar.gz \
-    && tar -xzf crelay.tar.gz \
-    && cd "crelay-${CRELAY_REF}/src" \
+    && mkdir crelay \
+    && tar -xzf crelay.tar.gz -C crelay --strip-components=1 \
+    && cd crelay/src \
     && make \
     && install -m 0755 crelay /usr/local/bin/crelay
 
@@ -89,7 +88,7 @@ RUN apt-get update \
         libatomic1 \
         libpulse0 \
     && rm -rf /var/lib/apt/lists/*
-RUN curl -L -o /usr/local/bin/yt-dlp "https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp" \
+RUN curl -fL -o /usr/local/bin/yt-dlp "https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp" \
     && chmod +x /usr/local/bin/yt-dlp \
     && /usr/local/bin/yt-dlp --version
 WORKDIR /app

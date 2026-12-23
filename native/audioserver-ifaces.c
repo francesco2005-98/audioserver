@@ -26,7 +26,7 @@ static int hidden(const char *name) {
       || strncmp(name, "cni", 3) == 0
       || strncmp(name, "flannel", 7) == 0
       || strncmp(name, "cali", 4) == 0
-      || strncmp(name, "vxlan", 3) == 0
+      || strncmp(name, "vxlan", 5) == 0
       || strncmp(name, "tun", 3) == 0
       || strncmp(name, "tap", 3) == 0
       || strncmp(name, "wg", 2) == 0

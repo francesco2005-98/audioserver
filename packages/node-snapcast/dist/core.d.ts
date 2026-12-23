@@ -86,7 +86,9 @@ export declare class SnapcastCore {
     private encodeMessage;
     private nextId;
     private nowTv;
+    private uptimeOffsetUs;
     private nowUs;
+    private decodeSegment;
     private extractStreamId;
     private normalizeBasePath;
     private resolveStreamId;
