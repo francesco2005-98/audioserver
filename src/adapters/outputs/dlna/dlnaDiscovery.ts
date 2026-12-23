@@ -208,7 +208,7 @@ async function searchSsdp(options: DeviceDiscoveryOptions): Promise<SsdpResponse
   const mx = Math.max(1, Math.min(5, options.mx ?? 2));
   const totalWindowMs = Math.max(options.timeoutMs ?? 4000, mx * 1000 + 500);
   const responses: SsdpResponse[] = [];
-  const seen = new Set<string>();
+  const seen = new Map<string, SsdpResponse>();
 
   // Register the listener BEFORE binding/sending so fast responders can't answer into a void.
   socket.on('message', (msg, rinfo) => {
@@ -219,21 +219,21 @@ async function searchSsdp(options: DeviceDiscoveryOptions): Promise<SsdpResponse
         return;
       }
       const key = `${rinfo.address}|${location}`;
-      if (seen.has(key)) {
+      const st = headers.st ?? headers.nt;
+      const known = seen.get(key);
+      if (known) {
+        // One device answers once per search target. Which answer lands first is chance, and only
+        // the renderer one says that this location is worth reading.
+        if (!isRendererTarget(known.st) && isRendererTarget(st)) {
+          known.st = st;
+          known.usn = headers.usn;
+        }
         return;
       }
-      seen.add(key);
-      log.debug('ssdp response', {
-        responder: rinfo.address,
-        st: headers.st ?? headers.nt,
-        location,
-      });
-      responses.push({
-        location,
-        responder: rinfo.address,
-        usn: headers.usn,
-        st: headers.st ?? headers.nt,
-      });
+      log.debug('ssdp response', { responder: rinfo.address, st, location });
+      const response = { location, responder: rinfo.address, usn: headers.usn, st };
+      seen.set(key, response);
+      responses.push(response);
     } catch (error) {
       log.debug('error parsing ssdp response', {
         message: error instanceof Error ? error.message : String(error),
@@ -241,9 +241,22 @@ async function searchSsdp(options: DeviceDiscoveryOptions): Promise<SsdpResponse
     }
   });
 
+  // Kept for the socket's whole life: every send can fail (no route, a host name that does not
+  // resolve), and an error without a listener is an uncaught exception.
+  let bound = false;
   await new Promise<void>((resolve, reject) => {
-    socket.once('error', reject);
-    socket.bind(() => resolve());
+    socket.on('error', (error) => {
+      if (!bound) {
+        socket.close();
+        reject(error);
+        return;
+      }
+      log.debug('ssdp search socket error', { message: error.message });
+    });
+    socket.bind(() => {
+      bound = true;
+      resolve();
+    });
   });
 
   const requests = SEARCH_TARGETS.map((target) => buildSearchRequest(mx, target));
@@ -270,6 +283,11 @@ async function searchSsdp(options: DeviceDiscoveryOptions): Promise<SsdpResponse
   await delay(Math.max(0, totalWindowMs - elapsed));
   socket.close();
   return responses;
+}
+
+function isRendererTarget(st: string | undefined): boolean {
+  const lower = (st ?? '').toLowerCase();
+  return lower.includes('mediarenderer') || lower.includes('avtransport');
 }
 
 function matchesHost(

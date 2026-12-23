@@ -447,7 +447,8 @@ function Stereo({ zoneId, active, rate }: { zoneId: number; active: boolean; rat
     if (!active || left === null || right === null || (left < 40 && right < 40)) {
       return '—';
     }
-    const db = 20 * Math.log10((Math.max(left, 1) + 1) / (Math.max(right, 1) + 1));
+    // The wire values are already dB positions (see `toHeight`), so the difference is the balance.
+    const db = toDb(left) - toDb(right);
     const side = db > 0.2 ? ' L' : db < -0.2 ? ' R' : '';
     return `${Math.abs(db) < 0.05 ? '0.0' : Math.abs(db).toFixed(1)}${side}`;
   };

@@ -45,6 +45,7 @@ export class SnapcastCore {
         this.groupConfigs = new Map();
         this.clientToGroup = new Map();
         this.rpcStreams = new Map();
+        this.uptimeOffsetUs = null;
         this.log = options.logger ?? noopLogger;
         this.hooks = options.hooks ?? {};
         this.defaultOutput = options.defaultOutput ?? DEFAULT_OUTPUT;
@@ -253,8 +254,8 @@ export class SnapcastCore {
                     await waitForClient();
                 }
                 for await (const chunk of stream) {
-                    const active = this.streams.get(streamId);
-                    if (!active || active.closed)
+                    // A replacement registers under the same id; this consumer must not feed it.
+                    if (this.streams.get(streamId) !== active || active.closed)
                         return;
                     if (!this.hasActiveClient(streamId)) {
                         await waitForClient();
@@ -275,7 +276,11 @@ export class SnapcastCore {
             }
             finally {
                 this.log.debug('snapcast stream closed', { zoneId });
-                this.clearStream(streamId);
+                // Only while the stream is still ours: a source replaced under the same id ends
+                // after its successor is registered, and clearing by id would take that one down.
+                if (this.streams.get(streamId) === active) {
+                    this.clearStream(streamId);
+                }
             }
         };
         const active = {
@@ -834,8 +839,25 @@ export class SnapcastCore {
         return { sec, usec };
     }
     nowUs() {
-        // Use host uptime to align with snapclient steady clock (CLOCK_BOOTTIME).
-        return Math.trunc(os.uptime() * 1_000_000);
+        // Use host uptime to align with snapclient steady clock (CLOCK_BOOTTIME). os.uptime()
+        // only steps every 10 ms, so it sets the base and the monotonic clock fills in between;
+        // a larger gap means the host was suspended, which the monotonic clock does not count.
+        const uptimeUs = os.uptime() * 1_000_000;
+        const monotonicUs = performance.now() * 1000;
+        if (this.uptimeOffsetUs === null ||
+            Math.abs(monotonicUs + this.uptimeOffsetUs - uptimeUs) > 100_000) {
+            this.uptimeOffsetUs = uptimeUs - monotonicUs;
+        }
+        return Math.trunc(monotonicUs + this.uptimeOffsetUs);
+    }
+    /** A peer controls this path; a malformed escape must not throw out of the upgrade handler. */
+    decodeSegment(segment) {
+        try {
+            return decodeURIComponent(segment);
+        }
+        catch {
+            return segment;
+        }
     }
     extractStreamId(url) {
         const safeUrl = url || '/snapcast';
@@ -852,10 +874,10 @@ export class SnapcastCore {
             return streamParam.trim();
         }
         if (path.startsWith('/stream/')) {
-            return decodeURIComponent(path.slice('/stream/'.length)) || null;
+            return this.decodeSegment(path.slice('/stream/'.length)) || null;
         }
         if (path.startsWith('/snapcast/')) {
-            return decodeURIComponent(path.slice('/snapcast/'.length)) || null;
+            return this.decodeSegment(path.slice('/snapcast/'.length)) || null;
         }
         return 'default';
     }

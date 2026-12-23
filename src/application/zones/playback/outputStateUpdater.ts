@@ -71,7 +71,16 @@ export function updateOutputState(args: {
     normalizedCurrentUri.length > 0 &&
     normalizedIncomingUri.length > 0 &&
     normalizedCurrentUri !== normalizedIncomingUri;
-  if (!ignoreStartupUriReconcile && matchedIndex >= 0 && matchedIndex !== ctx.queue.currentIndex) {
+  // A track can be in the queue twice, and the lookup answers with the first one. When the report
+  // names what the queue is already on, there is nothing to move.
+  const alreadyOnReportedUri =
+    normalizedIncomingUri.length > 0 && normalizedCurrentUri === normalizedIncomingUri;
+  if (
+    !ignoreStartupUriReconcile &&
+    !alreadyOnReportedUri &&
+    matchedIndex >= 0 &&
+    matchedIndex !== ctx.queue.currentIndex
+  ) {
     ctx.queueController.setCurrentIndex(matchedIndex);
     const current = ctx.queueController.current();
     if (current) {

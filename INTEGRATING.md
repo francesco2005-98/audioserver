@@ -166,6 +166,13 @@ host and port you already know, which is what a Docker setup on another network 
 | `muted` | boolean | Silenced on purpose. A muted zone reports `volume: 0`; this says it will come back to the level it had. Any write that puts the volume above zero clears it, so you never have to unmute before turning something up. |
 | `repeat` | `off` \| `one` \| `all` | |
 | `shuffle` | boolean | |
+| `track` | object \| **null** | `null` when the zone has nothing loaded. |
+| `source` | object \| **null** | Where the audio comes from. |
+| `group` | object \| **null** | `null` when the zone plays on its own; `members` lists leader first. |
+| `output` | object \| **null** | `protocol` is e.g. `sendspin`, `snapcast`, `googlecast`, `dlna`, `sonos`, `airplay`. |
+| `format` | object \| **null** | The source audio and output audio format. |
+| `session` | object \| **null** | Counters for the current run of playback; `null` while nothing plays. See below. |
+| `error` | string \| *absent* | Why the last thing this zone was asked to play did not play. |
 
 `track.colors` is the palette derived from the current cover artwork. It is `null` when there
 is no cover or when the artwork could not be processed.
@@ -178,12 +185,10 @@ capabilities describe what the client can accept.
 `powerState.power` is the last confirmed physical power signal. `powerState.target` is the
 desired signal. When `managed` is false, no physical power action is configured and
 `idleTimeoutMs` is `null`.
-| `track` | object \| **null** | `null` when the zone has nothing loaded. |
-| `source` | object \| **null** | Where the audio comes from. |
-| `group` | object \| **null** | `null` when the zone plays on its own; `members` lists leader first. |
-| `output` | object \| **null** | `protocol` is e.g. `sendspin`, `snapcast`, `googlecast`, `dlna`, `sonos`, `airplay`. |
-| `format` | object \| **null** | The source audio and output audio format. |
-| `error` | string \| *absent* | Why the last thing this zone was asked to play did not play. |
+
+`session` counts what happened since the zone started playing: `startedAt` (Unix milliseconds),
+`tracks`, `bitPerfect` (how many of those tracks reached the output untouched), `formatChanges` and
+`clockResyncs`.
 
 `output.device` is present when the protocol identifies a specific device — for
 squeezelite that is the SlimProto MAC, i.e. what its `-m` is set to:
@@ -282,6 +287,8 @@ format when it was declared by the provider or successfully probed:
     "equalizer": null,
     "gainDb": null,
     "delayMs": null,
+    "dither": null,
+    "headroomDb": null,
     "crossfading": false
   }
 }
@@ -312,6 +319,8 @@ client can show *why* a stream is not bit-perfect rather than only that it is no
 | `equalizer` | The zone's 10-band EQ, when any band is off zero. Gains in dB, low band first. |
 | `gainDb` | Gain by origin: `source` is the provider's own loudness normalisation (Spotify sends one), `output` a fixed trim. `null` when both are zero. |
 | `delayMs` | Pre-delay for aligning this source against another output. `null` when none. |
+| `dither` | The dither used where samples lose width. `null` when nothing was narrowed. |
+| `headroomDb` | Attenuation in dB (negative) ahead of a boosting EQ, so the boost cannot clip. `null` when none was needed. |
 | `crossfading` | True while a crossfade is blending, which requantises by definition. |
 
 It is **`null`-able rather than defaulted to a chain of `false`**, and the distinction carries
@@ -340,8 +349,7 @@ first change arrives. A `: keep-alive` comment is sent every 25 s.
 
 That opening `server.snapshot` says your stream has state, not that the server has
 finished starting — [`GET /ready`](#supervising-the-server) is the only thing that
-answers that. It was called `server.ready` up to 4.0.0-beta.18, which read like a readiness claim
-and contradicted `/ready` whenever the two disagreed.
+answers that.
 
 ```
 data: {"type":"server.snapshot","zones":[ … ]}
@@ -406,14 +414,32 @@ GET /api/v1/zones/{id}/analysis?types=loudness,spectrum,f_peak,peak,pitch,stereo
 The stream starts with `analysis.ready`. After that, each `data:` line is one analysis event:
 
 ```json
-{"type":"loudness","value":0.42,"timestampUs":1720000000000000}
+{"type":"loudness","value":38200,"timestampUs":1720000000000000}
 {"type":"spectrum","bins":[12,18,31],"timestampUs":1720000000050000}
 {"type":"pitch","midiQ88":17612,"confidence":0.81,"timestampUs":1720000000050000}
 {"type":"stereo","left":41200,"right":39880,"timestampUs":1720000000050000}
 ```
 
-`types` selects the features, `rate` is capped at 60 events per second and `bins` controls the
-spectrum resolution. The stream is fed from the zone's PCM output, so it is independent of the
+`analysis.ready` describes what follows: `types`, `rateMax`, the PCM `format`, `floorDb`, `fullScale`,
+the `spectrum` geometry, `timeline` and `serverNowUs`. It is sent again when the audio format changes.
+`loudness`, `spectrum`, `stereo` and the `amplitude` of `f_peak` are positions from 0 to `fullScale` (65535) on a dB scale
+from `floorDb` (-60 dBFS) to 0 dBFS, not linear amplitudes. `timestampUs` runs on the server's own
+clock: `timeline` says whether it marks when the audio is heard (`presentation`) or when it was
+captured (`capture`), and `serverNowUs` is that clock's reading, repeated every 25 s as
+`{"type":"analysis.clock","serverNowUs":…}` so a client can stay aligned.
+
+Five more types are sent only when named, because each costs more to measure or to send:
+
+| type | fields |
+| --- | --- |
+| `correlation` | `value`, `dcOffset` |
+| `truepeak` | `leftDb`, `rightDb` in dBTP (`null` when silent), `clips`: full-scale samples in this track |
+| `ebu` | `momentary`, `shortTerm`, `integrated` in LUFS, `range` in LU; each `null` until enough audio has passed |
+| `scope` | `points`: a decimated waveform, signed bytes as base64 |
+| `gonio` | `points`: front left/right sample pairs, interleaved signed bytes as base64 |
+
+`types` selects the features, `rate` is events per second (default 20, capped at 60) and `bins`
+controls the spectrum resolution (default 32, 4–256). The stream is fed from the zone's PCM output, so it is independent of the
 Sendspin protocol; Sendspin and browser clients consume the same central analysis pipeline.
 Analysis is realtime data rather than zone state and is therefore deliberately not included in
 `zone.changed` or persisted in the zone object.
@@ -499,7 +525,7 @@ instead of sleeping and hoping.
 ```json
 {
   "status": "degraded",
-  "version": "4.0.0-beta.17",
+  "version": "1.0.0",
   "uptimeSec": 451,
   "phase": "ready",
   "checks": [
@@ -597,8 +623,9 @@ exactly when the picture does.
 
 ## Commands
 
-All return **`204 No Content`** on success. The resulting state arrives over
-`/api/v1/events`.
+Unless noted, these return **`204 No Content`** on success and the resulting state arrives over
+`/api/v1/events`. The ones with something to tell you answer with a body: `equalizer`, `group`,
+`output/delay` and starting an `alert` return `200`, adding a favourite returns `201` with the favourite.
 
 ```
 POST /api/v1/zones/{id}/play    {"uri": "…"}   or  no body to resume
@@ -615,6 +642,7 @@ PUT  /api/v1/zones/{id}/input      {"input": "linein-ms3h9f42"}
 PUT  /api/v1/zones/{id}/equalizer  {"bands": [3,3,2,1,0,0,-1,-2,-2,-3]}
 PUT  /api/v1/zones/{id}/repeat     {"repeat": "off" | "all" | "one"}
 PUT  /api/v1/zones/{id}/shuffle    {"shuffle": true}
+PUT  /api/v1/zones/{id}/output/delay  {"delayMs": 60}   see "Output delay"
 
 POST   /api/v1/zones/{id}/queue    {"uri": "…"}            add to the end
 POST   /api/v1/zones/{id}/queue    {"uri": "…", "next": true}   add after what is playing
@@ -959,6 +987,7 @@ Results are grouped by kind, and every item names the service it came from.
 kind is **not asked** for it. Ask for albums and SoundCloud sits it out, because SoundCloud
 has no album search — check `searchableKinds` in `/services` to see what each one offers
 rather than assuming they are alike. `service` narrows which providers are asked at all.
+`limit` applies to each kind: default 20, max 100.
 
 `services` in the response says who answered, with `failed: true` on any that errored — so
 a provider outage looks like a partial answer rather than "no matches".
@@ -1167,14 +1196,15 @@ reflect it — write here when your own UI changes, and read here to pick up cha
 elsewhere. The server does not push your change back to you.
 
 Errors are `4xx` with `{"error":"…"}`: `zone-not-found`, `invalid-json`,
-`invalid-volume`, `invalid-position`, `invalid-power`, `invalid-uri`, `invalid-repeat`, `invalid-shuffle`, `invalid-equalizer-bands`,
+`invalid-volume`, `invalid-muted`, `invalid-delay`, `invalid-position`, `invalid-power`, `invalid-uri`, `invalid-repeat`, `invalid-shuffle`, `invalid-equalizer-bands`,
 `invalid-queue-patch`, `invalid-queue-delete`, `queue-item-not-found`,
-`invalid-target-zone`, `handoff-not-possible`, `handoff-failed`,
+`invalid-target-zone`, `handoff-not-possible`,
 `invalid-favorite-patch`, `invalid-favorite-delete`, `invalid-favorite-order`,
 `favorite-not-found`, `invalid-members`,
-`invalid-alert-kind`, `invalid-text`, `invalid-zones`,
-`invalid-input`, `input-not-found`, `invalid-query`,
-`method-not-allowed`.
+`invalid-alert-kind`, `invalid-text`, `invalid-url`, `invalid-zones`,
+`invalid-input`, `input-not-found`, `invalid-query`, `missing-uri`, `no-waveform`,
+`destination-not-found`, `not-found`, `method-not-allowed`. Two are `5xx`: `handoff-failed` (500)
+and `local-playback-unavailable` (501).
 
 ## MQTT
 
@@ -1213,7 +1243,8 @@ reason, and a field with no value is published empty rather than dropped — so 
 clears when playback stops instead of keeping the last track.
 
 Everything is **retained**, so a consumer that connects later sees current state
-immediately instead of waiting for the next change.
+immediately instead of waiting for the next change. The one exception is the per-second
+`position` tick described below, which is sent unretained.
 
 A topic is only written when **its own** value moved: a volume step publishes `volume` and the
 JSON object, and leaves the title, album and cover url alone. So the message rate on a topic is

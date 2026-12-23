@@ -64,16 +64,26 @@ export function handleConnectProxy(req: IncomingMessage, res: ServerResponse, pa
     },
     (answer) => {
       res.writeHead(answer.statusCode ?? 502, answer.headers);
+      // An answer cut short must not be finished off as if it were whole.
+      answer.on('error', () => res.destroy());
       answer.pipe(res);
     },
   );
   upstream.on('timeout', () => upstream.destroy(new Error('timeout')));
   upstream.on('error', (error) => {
     log.debug('spotify connect request failed', { localPort, message: error.message });
-    if (!res.headersSent) {
-      res.writeHead(502, { 'Content-Type': 'text/plain' });
+    if (res.headersSent) {
+      res.destroy();
+      return;
     }
+    res.writeHead(502, { 'Content-Type': 'text/plain' });
     res.end();
+  });
+  // A phone that has gone leaves nobody to answer, and Soloist with a request it cannot finish.
+  res.on('close', () => {
+    if (!res.writableFinished) {
+      upstream.destroy();
+    }
   });
   req.pipe(upstream);
 }

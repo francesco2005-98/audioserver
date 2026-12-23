@@ -96,7 +96,7 @@ import { buildTidalRoutes } from '@/adapters/http/adminApi/tidal/tidalHandlers';
 import { buildAlertsRoutes } from '@/adapters/http/adminApi/alerts/alertsHandlers';
 import { buildSubsonicRoutes } from '@/adapters/http/adminApi/subsonic/subsonicHandlers';
 import { buildMqttRoutes } from '@/adapters/http/adminApi/mqtt/mqttHandlers';
-import { hasAdminUser } from '@/application/auth/localUsers';
+import { findUser, hasAdminUser } from '@/application/auth/localUsers';
 import { buildUsersRoutes } from '@/adapters/http/adminApi/users/usersHandlers';
 import type { AlertFilesPort } from '@/ports/AlertFilesPort';
 import { buildTransportsRoutes } from '@/adapters/http/adminApi/transports/transportsHandlers';
@@ -227,7 +227,10 @@ export class AdminApiHandler {
   private readonly httpPort: number;
   private readonly clockOffsetTracker = new ClockOffsetTracker(this.log);
   private readonly routes: Route[];
-  private readonly sessionStore = new AdminSessionStore();
+  private readonly sessionStore = new AdminSessionStore(
+    (username) => findUser(this.configPort, username)?.admin === true,
+  );
+
   private readonly miniserverAuthClient = new MiniserverAuthClient();
 
   constructor(options: AdminApiOptions) {
@@ -417,6 +420,7 @@ export class AdminApiHandler {
       ...buildUsersRoutes({
         log: this.log,
         configPort: this.configPort,
+        sessionStore: this.sessionStore,
         readJsonBody: (req, res, max) => readJsonBody(req, res, max),
         sendJson: (res, status, payload) => sendJson(res, status, payload),
       }),

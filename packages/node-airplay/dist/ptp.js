@@ -121,7 +121,14 @@ export class PtpEngine {
     }
     async start() {
         this.eventSocket = await this.bind(EVENT_PORT, (msg, rinfo) => this.onEvent(msg, rinfo));
-        this.generalSocket = await this.bind(GENERAL_PORT, (msg, rinfo) => this.onGeneral(msg, rinfo));
+        try {
+            this.generalSocket = await this.bind(GENERAL_PORT, (msg, rinfo) => this.onGeneral(msg, rinfo));
+        }
+        catch (err) {
+            // Do not keep holding the event port for an engine that never started.
+            this.stop();
+            throw err;
+        }
         this.sendAnnounce();
         this.sendSync();
         this.sendSignaling();

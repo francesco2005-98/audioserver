@@ -46,18 +46,55 @@ export class TwoStagePipeline {
    */
   public startDecoder(args: string[], isCrossfadeActive: () => boolean): void {
     this.encoderInput = new PassThrough();
-    this.pcmPipe = new PassThrough();
+    const proc = this.spawnDecoder(args, { onEnded: () => undefined });
+    this.attachDecoder(proc, this.encoderInput, isCrossfadeActive);
+  }
 
-    const proc = this.spawnDecoder(args, {
-      onEnded: () => {
-        if (!isCrossfadeActive()) {
-          this.encoderInput?.end();
-        }
-      },
-    });
+  /**
+   * Make `proc` the pipeline's decoder: decoder.stdout → fresh pcmPipe → `encoderInput`.
+   *
+   * The encoder is told the audio is over only when the decoder is gone *and* everything it wrote has
+   * passed through. Its exit alone comes first — the kernel still holds the tail — and ending
+   * `encoderInput` there made that tail a write after end, which cut the last moments off the track.
+   *
+   * The streams are captured rather than read off `this`: a restart replaces them, and the exit of
+   * the decoder it replaced must not end the new run's input.
+   */
+  public attachDecoder(
+    proc: ChildProcessWithoutNullStreams,
+    encoderInput: PassThrough,
+    isCrossfadeActive: () => boolean,
+  ): void {
+    const pcmPipe = new PassThrough();
+    this.decoder = proc;
+    this.pcmPipe = pcmPipe;
+    this.encoderInput = encoderInput;
+    proc.stdout.pipe(pcmPipe, { end: false });
+    pcmPipe.pipe(encoderInput, { end: false });
 
-    proc.stdout.pipe(this.pcmPipe, { end: false });
-    this.pcmPipe.pipe(this.encoderInput, { end: false });
+    let finished = false;
+    const finish = (): void => {
+      if (finished || isCrossfadeActive() || this.pcmPipe !== pcmPipe) {
+        return;
+      }
+      finished = true;
+      pcmPipe.once('end', () => encoderInput.end());
+      pcmPipe.end();
+    };
+    const onGone = (): void => {
+      if (proc.stdout.readableEnded || proc.stdout.destroyed) {
+        finish();
+        return;
+      }
+      proc.stdout.once('end', finish);
+      proc.stdout.once('close', finish);
+    };
+    if (hasExited(proc)) {
+      onGone();
+      return;
+    }
+    proc.once('exit', onGone);
+    proc.once('error', onGone);
   }
 
   /**
@@ -96,25 +133,36 @@ export class TwoStagePipeline {
   public terminateDecoder(): void {
     const proc = this.decoder;
     if (!proc) return;
-    proc.stdout.removeAllListeners();
-    // Drain stdout to nowhere, or an ffmpeg blocked in write() on a pipe nobody reads never reaches the
-    // point where it acts on the signal below.
-    proc.stdout.resume();
-    // Close stdin for the same reason on the other side: a decoder fed by a live producer sits in a
-    // blocking read() and only notices SIGTERM once that returns, so it would take the full SIGKILL
-    // timeout to die. EOF lets it flush and exit at once — measured 2.5 s down to ~40 ms for a topology
-    // swap that has to wait for this exit.
-    if (!proc.stdin.destroyed) {
-      proc.stdin.end();
-    }
     this.decoder = undefined;
-    proc.kill('SIGTERM');
-    // Escalate to SIGKILL if it does not exit (e.g. wedged in an -reconnect loop
-    // on a slow input). Gate on real exit, not proc.killed (which is already true
-    // after the SIGTERM above), or a stuck decoder leaks.
-    const killTimer = setTimeout(() => {
-      if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
-    }, 2000);
-    proc.once('exit', () => clearTimeout(killTimer));
+    terminateDecoderProcess(proc);
   }
+}
+
+/** Whether the process is already gone, so an `exit` listener attached now would never fire. */
+export function hasExited(proc: ChildProcessWithoutNullStreams): boolean {
+  return typeof proc.exitCode === 'number' || typeof proc.signalCode === 'string';
+}
+
+/** Take a decoder down for good, whoever owned it. */
+export function terminateDecoderProcess(proc: ChildProcessWithoutNullStreams): void {
+  if (hasExited(proc)) return;
+  proc.stdout.removeAllListeners();
+  // Drain stdout to nowhere, or an ffmpeg blocked in write() on a pipe nobody reads never reaches the
+  // point where it acts on the signal below.
+  proc.stdout.resume();
+  // Close stdin for the same reason on the other side: a decoder fed by a live producer sits in a
+  // blocking read() and only notices SIGTERM once that returns, so it would take the full SIGKILL
+  // timeout to die. EOF lets it flush and exit at once — measured 2.5 s down to ~40 ms for a topology
+  // swap that has to wait for this exit.
+  if (!proc.stdin.destroyed) {
+    proc.stdin.end();
+  }
+  proc.kill('SIGTERM');
+  // Escalate to SIGKILL if it does not exit (e.g. wedged in an -reconnect loop
+  // on a slow input). Gate on real exit, not proc.killed (which is already true
+  // after the SIGTERM above), or a stuck decoder leaks.
+  const killTimer = setTimeout(() => {
+    if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
+  }, 2000);
+  proc.once('exit', () => clearTimeout(killTimer));
 }

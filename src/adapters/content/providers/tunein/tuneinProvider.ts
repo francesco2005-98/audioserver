@@ -31,10 +31,12 @@ export class TuneInProvider {
   private readonly searchCacheMaxSize = 200;
   private readonly tuneCache = new Map<
     string,
-    { url: string | null; fetchedAt: number; inFlight?: Promise<string | null> }
+    { url: string | null; fetchedAt: number; failed?: boolean; inFlight?: Promise<string | null> }
   >();
 
   private readonly tuneCacheTtlMs = 60 * 60 * 1000;
+  /** A lookup that failed is asked again soon; an hour of silence is not what an outage costs. */
+  private readonly tuneFailureTtlMs = 60 * 1000;
   private localStationsCache: { items: RadioStation[]; fetchedAt: number; inFlight?: Promise<RadioStation[]> } | null = null;
   private readonly customRadioStore: CustomRadioStore;
 
@@ -225,7 +227,8 @@ export class TuneInProvider {
     }
 
     const cached = this.tuneCache.get(id);
-    if (cached && Date.now() - cached.fetchedAt <= this.tuneCacheTtlMs) {
+    const ttlMs = cached?.failed ? this.tuneFailureTtlMs : this.tuneCacheTtlMs;
+    if (cached && Date.now() - cached.fetchedAt <= ttlMs) {
       return cached.url ?? fallback ?? null;
     }
     if (cached?.inFlight) {
@@ -233,7 +236,8 @@ export class TuneInProvider {
       return url ?? fallback ?? null;
     }
 
-    const state = cached ?? { url: null, fetchedAt: 0 };
+    const state: { url: string | null; fetchedAt: number; failed?: boolean; inFlight?: Promise<string | null> } =
+      cached ?? { url: null, fetchedAt: 0 };
     state.inFlight = (async () => {
       try {
         const outlines = await this.api.tune(id);
@@ -242,12 +246,14 @@ export class TuneInProvider {
           | undefined;
         const resolved = match?.url ?? null;
         state.url = resolved;
+        state.failed = false;
         state.fetchedAt = Date.now();
         return resolved;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         log.debug('tunein tune failed', { id, message });
         state.url = null;
+        state.failed = true;
         state.fetchedAt = Date.now();
         return null;
       } finally {
@@ -357,19 +363,15 @@ export class TuneInProvider {
       if (!key) continue;
       this.searchCache.set(key, { station, seenAt: now });
     }
-    if (this.searchCache.size <= this.searchCacheMaxSize) {
+    const excess = this.searchCache.size - this.searchCacheMaxSize;
+    if (excess <= 0) {
       return;
     }
-    let oldestKey: string | null = null;
-    let oldestSeenAt = Number.POSITIVE_INFINITY;
-    for (const [key, value] of this.searchCache.entries()) {
-      if (value.seenAt < oldestSeenAt) {
-        oldestSeenAt = value.seenAt;
-        oldestKey = key;
-      }
-    }
-    if (oldestKey) {
-      this.searchCache.delete(oldestKey);
+    const oldestFirst = [...this.searchCache.entries()].sort(
+      ([, a], [, b]) => a.seenAt - b.seenAt,
+    );
+    for (const [key] of oldestFirst.slice(0, excess)) {
+      this.searchCache.delete(key);
     }
   }
 

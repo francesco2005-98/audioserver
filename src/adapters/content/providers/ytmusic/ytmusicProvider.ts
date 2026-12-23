@@ -7,6 +7,7 @@ import { stripAccountSlug } from '@/adapters/content/utils/folderIdPrefix';
 import { convertCookieToNetscape } from '@/adapters/content/providers/ytmusic/ytmusicCookie';
 import {
   YtMusicCookieExpiredError,
+  YtMusicInnertubeError,
   ytmBrowse,
   type YtMusicContinuation,
   type YtMusicInnertubeClientOptions,
@@ -132,11 +133,12 @@ export class YtMusicProvider implements ContentProvider {
     const cap = Math.max(1, limit || 50);
 
     if (normalized === 'root') {
-      return this.buildRootFolder(start);
+      return this.buildRootFolder(start, cap);
     }
 
     if (normalized.type === 'playlists') {
       const library = await this.fetchLibraryPlaylists();
+      if (!library) return null;
       const items: ContentFolderItem[] = [];
       if (start === 0 && this.hasCookie()) {
         items.push(this.folderLink('liked', 'Liked songs'));
@@ -156,16 +158,19 @@ export class YtMusicProvider implements ContentProvider {
 
     if (normalized.type === 'albums') {
       const albums = await this.fetchLibraryAlbums();
+      if (!albums) return null;
       return slicedPage({ id: folderId, name: 'Albums', service: 'ytmusic', start }, albums, cap);
     }
 
     if (normalized.type === 'artists') {
       const artists = await this.fetchLibraryArtists();
+      if (!artists) return null;
       return slicedPage({ id: folderId, name: 'Artists', service: 'ytmusic', start }, artists, cap);
     }
 
     if (normalized.type === 'popular') {
       const tracks = await this.fetchTrackSearchResults({ query: 'top hits', offset: start, limit: cap });
+      if (!tracks) return null;
       return estimatedPage(
         { id: folderId, name: 'Popular', service: 'ytmusic', start, items: tracks },
         cap,
@@ -174,6 +179,7 @@ export class YtMusicProvider implements ContentProvider {
 
     if (normalized.type === 'newReleases') {
       const albums = await this.fetchTrackSearchResults({ query: 'new music', offset: start, limit: cap });
+      if (!albums) return null;
       return estimatedPage(
         { id: folderId, name: 'New Releases', service: 'ytmusic', start, items: albums },
         cap,
@@ -189,14 +195,7 @@ export class YtMusicProvider implements ContentProvider {
         this.folderLink('genre:jazz', 'Jazz'),
         this.folderLink('genre:classical', 'Classical'),
       ];
-      return {
-        id: folderId,
-        name: 'Genres & Moods',
-        service: 'ytmusic',
-        start,
-        totalitems: items.length,
-        items,
-      };
+      return slicedPage({ id: folderId, name: 'Genres & Moods', service: 'ytmusic', start }, items, cap);
     }
 
     if (normalized.type === 'likedSongs') {
@@ -205,6 +204,7 @@ export class YtMusicProvider implements ContentProvider {
 
     if (normalized.type === 'genre') {
       const tracks = await this.fetchTrackSearchResults({ query: `${normalized.q} music`, offset: start, limit: cap });
+      if (!tracks) return null;
       return estimatedPage(
         { id: folderId, name: normalized.q.toUpperCase(), service: 'ytmusic', start, items: tracks },
         cap,
@@ -213,6 +213,7 @@ export class YtMusicProvider implements ContentProvider {
 
     if (normalized.type === 'artist') {
       const tracks = await this.fetchArtistTracksFromInnertube(normalized.id, start, cap);
+      if (!tracks) return null;
       return estimatedPage(
         { id: folderId, name: 'Artist', service: 'ytmusic', start, items: tracks },
         cap,
@@ -220,11 +221,16 @@ export class YtMusicProvider implements ContentProvider {
     }
 
     if (normalized.type === 'album') {
-      let tracks = await this.fetchAlbumTracksFromInnertube(normalized.id, start, cap);
+      let tracks: ContentFolderItem[] | null = await this.fetchAlbumTracksFromInnertube(
+        normalized.id,
+        start,
+        cap,
+      );
       if (tracks.length === 0) {
         const browseUrl = buildYtMusicBrowseUrl(normalized.id);
         tracks = await this.fetchTracksFromBrowse(browseUrl, start, cap);
       }
+      if (!tracks) return null;
       return estimatedPage(
         { id: folderId, name: 'Album', service: 'ytmusic', start, items: tracks },
         cap,
@@ -501,15 +507,8 @@ export class YtMusicProvider implements ContentProvider {
     if (lower === 'playlist' || lower === 'playlists') return { type: 'playlists' };
     if (lower === 'album' || lower === 'albums') return { type: 'albums' };
     if (lower === 'artist' || lower === 'artists') return { type: 'artists' };
-    if (lower.includes('popular') || lower.includes('recommend') || lower.includes('aanbevel')) {
-      return { type: 'popular' };
-    }
-    if (lower.includes('new')) return { type: 'newReleases' };
-    if (lower.includes('genres') || lower.includes('moods')) return { type: 'genres' };
-
-    if (lower === 'liked' || lower === 'likes' || lower === 'lm') return { type: 'likedSongs' };
-    if (lower.startsWith('genre:')) return { type: 'genre', q: lower.slice('genre:'.length) };
-
+    // An id that names its kind comes before the keywords below: a playlist or video id is
+    // random characters, and one that happens to spell 'new' is still that playlist.
     const trackMatch = key.match(/^track:(.+)$/i);
     if (trackMatch) return { type: 'track', id: trackMatch[1] ?? '' };
 
@@ -521,6 +520,15 @@ export class YtMusicProvider implements ContentProvider {
 
     const playlistMatch = key.match(/^playlist:(.+)$/i);
     if (playlistMatch) return { type: 'playlist', id: playlistMatch[1] ?? '' };
+
+    if (lower.includes('popular') || lower.includes('recommend') || lower.includes('aanbevel')) {
+      return { type: 'popular' };
+    }
+    if (lower.includes('new')) return { type: 'newReleases' };
+    if (lower.includes('genres') || lower.includes('moods')) return { type: 'genres' };
+
+    if (lower === 'liked' || lower === 'likes' || lower === 'lm') return { type: 'likedSongs' };
+    if (lower.startsWith('genre:')) return { type: 'genre', q: lower.slice('genre:'.length) };
 
     // YouTube channel IDs (artists) usually start with UC.
     if (/^UC[a-zA-Z0-9_-]{10,}$/.test(key)) return { type: 'artist', id: key };
@@ -537,15 +545,11 @@ export class YtMusicProvider implements ContentProvider {
     return { type: 'unknown', raw: folderId };
   }
 
-  private buildRootFolder(offset: number): ContentFolder {
+  private buildRootFolder(offset: number, limit: number): ContentFolder {
     // Keep this aligned with Spotify root ids so the Loxone client can navigate using numeric ids.
-    return {
-      id: 'root',
-      name: this.displayLabel,
-      service: 'ytmusic',
-      start: offset,
-      totalitems: 6,
-      items: [
+    return slicedPage(
+      { id: 'root', name: this.displayLabel, service: 'ytmusic', start: offset },
+      [
         this.folderLink('playlists', 'Playlists'),
         this.folderLink('albums', 'Albums'),
         this.folderLink('artists', 'Artists'),
@@ -553,7 +557,8 @@ export class YtMusicProvider implements ContentProvider {
         this.folderLink('new-releases', 'New Releases'),
         this.folderLink('genres', 'Genres & Moods'),
       ],
-    };
+      limit,
+    );
   }
 
   private folderLink(id: string, name: string): ContentFolderItem {
@@ -582,7 +587,7 @@ export class YtMusicProvider implements ContentProvider {
     return '';
   }
 
-  private async fetchTracksFromBrowse(browseUrl: string, offset: number, limit: number): Promise<ContentFolderItem[]> {
+  private async fetchTracksFromBrowse(browseUrl: string, offset: number, limit: number): Promise<ContentFolderItem[] | null> {
     const cookieFile = await this.ensureCookieFile();
     try {
       const args = [
@@ -614,13 +619,13 @@ export class YtMusicProvider implements ContentProvider {
         const msg = err instanceof Error ? err.message : String(err);
         this.log.debug('ytmusic browse fetch failed', { providerId: this.providerId, browseUrl, message: msg });
       }
-      return [];
+      return null;
     } finally {
       // Keep cookie file around for reuse.
     }
   }
 
-  private async fetchTrackSearchResults(opts: { query: string; offset: number; limit: number }): Promise<ContentFolderItem[]> {
+  private async fetchTrackSearchResults(opts: { query: string; offset: number; limit: number }): Promise<ContentFolderItem[] | null> {
     const cookieFile = await this.ensureCookieFile();
     try {
       const url = buildYtMusicSearchUrl(opts.query);
@@ -659,7 +664,7 @@ export class YtMusicProvider implements ContentProvider {
         message: msg,
         ...(err instanceof YtDlpError && err.stderr ? { stderr: err.stderr.slice(0, 500) } : {}),
       });
-      return [];
+      return null;
     } finally {
       // Keep cookie file around for reuse.
     }
@@ -746,7 +751,9 @@ export class YtMusicProvider implements ContentProvider {
       recordYtMusicAuth(this.bridge.id, 'ok');
       return json;
     } catch (err) {
-      if (err instanceof YtMusicCookieExpiredError) {
+      const refused =
+        err instanceof YtMusicInnertubeError && (err.status === 401 || err.status === 403);
+      if (refused || err instanceof YtMusicCookieExpiredError) {
         recordYtMusicAuth(this.bridge.id, 'expired');
       }
       throw err;
@@ -810,7 +817,7 @@ export class YtMusicProvider implements ContentProvider {
     return rows;
   }
 
-  private async fetchLibraryAlbums(): Promise<ContentFolderItem[]> {
+  private async fetchLibraryAlbums(): Promise<ContentFolderItem[] | null> {
     if (!this.hasCookie()) {
       this.warnMissingCookieOnce();
       return [];
@@ -848,11 +855,11 @@ export class YtMusicProvider implements ContentProvider {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.log.warn('ytmusic library albums fetch failed', { providerId: this.providerId, message: msg });
-      return [];
+      return null;
     }
   }
 
-  private async fetchLibraryPlaylists(): Promise<ContentFolderItem[]> {
+  private async fetchLibraryPlaylists(): Promise<ContentFolderItem[] | null> {
     if (!this.hasCookie()) {
       this.warnMissingCookieOnce();
       return [];
@@ -890,11 +897,11 @@ export class YtMusicProvider implements ContentProvider {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.log.warn('ytmusic library playlists fetch failed', { providerId: this.providerId, message: msg });
-      return [];
+      return null;
     }
   }
 
-  private async fetchLibraryArtists(): Promise<ContentFolderItem[]> {
+  private async fetchLibraryArtists(): Promise<ContentFolderItem[] | null> {
     if (!this.hasCookie()) {
       this.warnMissingCookieOnce();
       return [];
@@ -936,7 +943,7 @@ export class YtMusicProvider implements ContentProvider {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.log.warn('ytmusic library artists fetch failed', { providerId: this.providerId, message: msg });
-      return [];
+      return null;
     }
   }
 
@@ -962,7 +969,7 @@ export class YtMusicProvider implements ContentProvider {
     }
   }
 
-  private async fetchArtistTracksFromInnertube(artistBrowseId: string, offset: number, limit: number): Promise<ContentFolderItem[]> {
+  private async fetchArtistTracksFromInnertube(artistBrowseId: string, offset: number, limit: number): Promise<ContentFolderItem[] | null> {
     if (!this.hasCookie()) {
       return [];
     }
@@ -984,7 +991,7 @@ export class YtMusicProvider implements ContentProvider {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.log.warn('ytmusic artist tracks fetch failed', { providerId: this.providerId, artistBrowseId, message: msg });
-      return [];
+      return null;
     }
   }
 }

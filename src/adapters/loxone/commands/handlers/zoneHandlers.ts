@@ -13,6 +13,7 @@ import { isMusicAssistantAudiopath } from '@/application/zones/internal/zoneAudi
 import type { PlaybackMetadata } from '@/ports/types/playback';
 import { BASE_LIBRARY, BASE_PLAYLIST, decodeLoxoneId } from '@/adapters/loxone/commands/utils/loxoneIdCodec';
 import type { ZoneManagerFacade } from '@/application/zones/createZoneManager';
+import type { ZoneState } from '@/domain/zones/zoneState';
 import type { ConfigPort } from '@/ports/ConfigPort';
 import type { FadeControllerPort } from '@/ports/FadeControllerPort';
 import { createLogger } from '@/shared/logging/logger';
@@ -39,9 +40,11 @@ export function createZoneHandlers(
   contentManager: ContentManager,
   configPort?: ConfigPort,
   fadeController: FadeControllerPort = noopFadeController,
+  /** Shapes a zone the way the events do; clients cannot read the internal state. */
+  projectState: (state: ZoneState) => unknown = (state) => state,
 ) {
   return {
-    audioGetStatus: (command: string) => audioGetStatus(zoneManager, command),
+    audioGetStatus: (command: string) => audioGetStatus(zoneManager, projectState, command),
     audioCfgGetQueue: (command: string) => audioCfgGetQueue(zoneManager, command),
     audioRecent: (command: string) => audioRecent(recentsManager, command),
     audioPlaylistPlay: (command: string) => audioPlaylistPlay(zoneManager, contentManager, fadeController, command),
@@ -62,11 +65,15 @@ export function createZoneHandlers(
   };
 }
 
-function audioGetStatus(zoneManager: ZoneManagerFacade, command: string) {
+function audioGetStatus(
+  zoneManager: ZoneManagerFacade,
+  projectState: (state: ZoneState) => unknown,
+  command: string,
+) {
   const parts = splitCommand(command);
   const zoneId = parseNumberPart(parts[1], 0);
   const state = zoneManager.getState(zoneId);
-  return buildResponse(command, 'status', state ? [state] : []);
+  return buildResponse(command, 'status', state ? [projectState(state)] : []);
 }
 
 function audioCfgGetQueue(zoneManager: ZoneManagerFacade, command: string) {
@@ -90,6 +97,9 @@ function audioCfgGetQueue(zoneManager: ZoneManagerFacade, command: string) {
 async function audioRecent(recentsManager: RecentsManager, command: string) {
   const parts = splitCommand(command);
   const zoneId = parseNumberPart(parts[1], 0);
+  if (parts[3] === 'clear') {
+    await recentsManager.clear(zoneId);
+  }
   const recents = await recentsManager.get(zoneId);
   return buildResponse(command, 'recent', recents ?? {});
 }
@@ -595,6 +605,10 @@ async function playToZone(
       new Promise<null>((resolve) => setTimeout(() => resolve(null), 800).unref?.()),
     ]);
   }
+  // Mute before the music is asked for, as with a favourite (#392).
+  if (fadeOpts.fade) {
+    fadeController.prime(zoneId);
+  }
   void zoneManager.playContent(zoneId, uri, name, metadata ?? undefined);
   if (fadeOpts.fade) {
     const duration = fadeOpts.fadeDurationMs ?? 120_000;
@@ -701,7 +715,7 @@ function buildEqualizerRawResponse(command: string, zoneId: number, bands: Reado
       }
     }
   ],
-  "command": "${command}"
+  "command": ${JSON.stringify(command)}
 }`;
 }
 

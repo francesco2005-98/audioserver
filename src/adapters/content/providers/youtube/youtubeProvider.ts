@@ -23,6 +23,9 @@ const enum FileType {
   PlaylistBrowsable = 7,
 }
 
+/** How far a listing built on a search may be paged; each page searches again from the top. */
+const MAX_SEARCH_DEPTH = 200;
+
 /** The leading segments a folder id may open with; anything else is an account slug. */
 const FOLDER_KINDS = ['track', 'playlist', 'channel', 'genre', 'search'] as const;
 
@@ -96,17 +99,17 @@ export class YoutubeProvider implements ContentProvider {
     const cap = Math.max(1, limit || 50);
 
     if (normalized === 'root') {
-      return this.buildRootFolder(start);
+      return this.buildRootFolder(start, cap);
     }
 
     if (normalized.type === 'trending') {
-      const tracks = await this.fetchTrending(cap);
-      return slicedPage({ id: folderId, name: 'Trending', service: 'youtube', start }, tracks, cap);
+      const tracks = await this.fetchTrending(start + cap);
+      return this.pageFromTop({ id: folderId, name: 'Trending', service: 'youtube', start }, tracks, cap);
     }
 
     if (normalized.type === 'newReleases') {
-      const tracks = await this.fetchSearchViaYtDlp('new music releases', cap);
-      return slicedPage({ id: folderId, name: 'New Releases', service: 'youtube', start }, tracks, cap);
+      const tracks = await this.fetchSearchViaYtDlp('new music releases', start + cap);
+      return this.pageFromTop({ id: folderId, name: 'New Releases', service: 'youtube', start }, tracks, cap);
     }
 
     if (normalized.type === 'genres') {
@@ -120,18 +123,23 @@ export class YoutubeProvider implements ContentProvider {
         this.folderLink('genre:rnb', 'R&B'),
         this.folderLink('genre:country', 'Country'),
       ];
-      return { id: folderId, name: 'Genres', service: 'youtube', start, totalitems: items.length, items };
+      return slicedPage({ id: folderId, name: 'Genres', service: 'youtube', start }, items, cap);
     }
 
     if (normalized.type === 'genre') {
-      const tracks = await this.fetchSearchViaYtDlp(`${normalized.q} music`, cap);
+      const tracks = await this.fetchSearchViaYtDlp(`${normalized.q} music`, start + cap);
       const name = normalized.q.charAt(0).toUpperCase() + normalized.q.slice(1);
-      return slicedPage({ id: folderId, name, service: 'youtube', start }, tracks, cap);
+      return this.pageFromTop({ id: folderId, name, service: 'youtube', start }, tracks, cap);
     }
 
     if (normalized.type === 'playlists') {
-      const tracks = await this.fetchSearchViaYtDlp('popular music playlist', cap);
-      return slicedPage({ id: folderId, name: 'Playlists', service: 'youtube', start }, tracks, cap);
+      const tracks = await this.fetchSearchViaYtDlp('popular music playlist', start + cap);
+      return this.pageFromTop({ id: folderId, name: 'Playlists', service: 'youtube', start }, tracks, cap);
+    }
+
+    if (normalized.type === 'search') {
+      const tracks = await this.fetchSearchResults(normalized.query, start + cap);
+      return this.pageFromTop({ id: folderId, name: normalized.query, service: 'youtube', start }, tracks, cap);
     }
 
     if (normalized.type === 'playlist') {
@@ -142,14 +150,16 @@ export class YoutubeProvider implements ContentProvider {
 
       if (this.apiClient) {
         try {
-          const entries = await this.apiClient.getPlaylistItems(normalized.id, cap);
+          const { entries, complete } = await this.apiClient.getPlaylistItems(normalized.id, start + cap);
           const items = entries.map((e) => this.mapApiVideoToTrack(e)).filter(Boolean) as ContentFolderItem[];
           const base = { id: folderId, name: meta?.title || 'Playlist', service: 'youtube', start };
-          // The playlist metadata carries a real count when we have it; otherwise the
-          // slice we just took is itself the whole list we fetched.
+          if (complete) {
+            return slicedPage(base, items, cap);
+          }
+          // Not at the end yet: the metadata's count says how far it goes, when we have it.
           return typeof meta?.count === 'number'
             ? knownPage({ ...base, items: items.slice(start, start + cap) }, meta.count)
-            : slicedPage(base, items, cap);
+            : this.pageFromTop(base, items, cap);
         } catch (err) {
           this.log.warn('youtube playlist via api failed, falling back to yt-dlp', { message: errMessage(err) });
         }
@@ -170,7 +180,7 @@ export class YoutubeProvider implements ContentProvider {
           : estimatedPage(base, cap);
       } catch (err) {
         this.log.warn('youtube playlist fetch failed', { folderId, message: errMessage(err) });
-        return { id: folderId, name: 'Playlist', service: 'youtube', start, totalitems: 0, items: [] };
+        return null;
       }
     }
 
@@ -187,7 +197,7 @@ export class YoutubeProvider implements ContentProvider {
         return estimatedPage({ id: folderId, name: 'Channel', service: 'youtube', start, items }, cap);
       } catch (err) {
         this.log.warn('youtube channel fetch failed', { folderId, message: errMessage(err) });
-        return { id: folderId, name: 'Channel', service: 'youtube', start, totalitems: 0, items: [] };
+        return null;
       }
     }
 
@@ -237,6 +247,20 @@ export class YoutubeProvider implements ContentProvider {
 
   public dispose(): void {}
 
+  /**
+   * A page of a listing that can only be read from the top.
+   *
+   * `all` holds what was found up to the end of this page, so its length says nothing about
+   * how much there is beyond it.
+   */
+  private pageFromTop(
+    base: { id: string; name: string; service: string; start: number },
+    all: ContentFolderItem[],
+    limit: number,
+  ): ContentFolder {
+    return estimatedPage({ ...base, items: all.slice(base.start, base.start + limit) }, limit);
+  }
+
   private async fetchSearchResults(query: string, limit: number): Promise<ContentFolderItem[]> {
     if (this.apiClient) {
       try {
@@ -250,7 +274,7 @@ export class YoutubeProvider implements ContentProvider {
   }
 
   private async fetchSearchViaYtDlp(query: string, limit: number): Promise<ContentFolderItem[]> {
-    const safeLimit = Math.max(1, Math.min(50, limit));
+    const safeLimit = Math.max(1, Math.min(MAX_SEARCH_DEPTH, limit));
     const args = [
       '-j', '--js-runtimes', 'node', '--flat-playlist', '--no-warnings', '--skip-download',
       `ytsearch${safeLimit}:${query}`,
@@ -353,14 +377,14 @@ export class YoutubeProvider implements ContentProvider {
     return { type: 'unknown', raw: folderId };
   }
 
-  private buildRootFolder(offset: number): ContentFolder {
+  private buildRootFolder(offset: number, limit: number): ContentFolder {
     const items: ContentFolderItem[] = [
       this.folderLink('trending', 'Trending'),
       this.folderLink('new-releases', 'New Releases'),
       this.folderLink('genres', 'Genres'),
       this.folderLink('playlists', 'Playlists'),
     ];
-    return { id: 'root', name: this.displayLabel, service: 'youtube', start: offset, totalitems: items.length, items };
+    return slicedPage({ id: 'root', name: this.displayLabel, service: 'youtube', start: offset }, items, limit);
   }
 
   private folderLink(id: string, name: string): ContentFolderItem {

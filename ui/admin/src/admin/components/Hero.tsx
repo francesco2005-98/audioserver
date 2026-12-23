@@ -71,7 +71,7 @@ export default function Hero(): JSX.Element {
         across it — see `@view-transition` in `theme.css`.
       */}
       <h1 className="hero-wordmark" aria-label="Audioserver">
-        <a className="hero-wordmark__link" href="/player/" title="Listen">
+        <a className="hero-wordmark__link" href="/player/" title={t('shell.player')}>
           <span className="hero-wordmark__audioserver">Audioserver</span>
         </a>
       </h1>

@@ -14,7 +14,7 @@
  * Neither shows a codec, a bitrate or a signal path. That is not an omission; it is the difference
  * between the two faces, and anything technical that ends up here belongs in the other one.
  */
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useApi } from '@/state/ServerContext';
 import { zoneCoverCss } from '@/art/cover';
 import { horizontalDrag } from '@/art/drag';
@@ -114,6 +114,9 @@ export function Transport({ cur, size }: { cur: Cur; size: 'phone' | 'bar' }) {
   );
 }
 
+/** How long the bar stays where it was let go, so it does not flick back before the room has moved. */
+const SEEK_SETTLE_MS = 700;
+
 /**
  * The timeline.
  *
@@ -124,17 +127,38 @@ export function Transport({ cur, size }: { cur: Cur; size: 'phone' | 'bar' }) {
 export function Timeline({ cur, bare = false }: { cur: Cur; bare?: boolean }) {
   const api = useApi();
   const [scrubbing, setScrubbing] = useState(false);
+  /** Where the finger is, 0–1, and for a moment after it lets go; the room's own position otherwise. */
+  const [held, setHeld] = useState<number | null>(null);
+  const target = useRef<number | null>(null);
+  const settle = useRef<ReturnType<typeof setTimeout>>();
+  useEffect(() => () => clearTimeout(settle.current), []);
   const leader = cur.leader;
 
+  /*
+   * One seek, on release. A seek restarts the stream in the room, and a drag across the bar is a
+   * hundred pointer moves: sent for each of them the room stuttered through every place on the way.
+   */
   const seek = horizontalDrag(
     (fraction) => {
-      if (leader && cur.durationSec > 0) {
-        void api.seek(leader.id, Math.round(fraction * cur.durationSec));
-      }
+      target.current = fraction;
+      setHeld(fraction);
     },
-    () => setScrubbing(true),
-    () => setScrubbing(false),
+    () => {
+      clearTimeout(settle.current);
+      setScrubbing(true);
+    },
+    (cancelled) => {
+      setScrubbing(false);
+      const fraction = target.current;
+      if (cancelled || fraction === null || !leader || cur.durationSec <= 0) {
+        setHeld(null);
+        return;
+      }
+      void api.seek(leader.id, Math.round(fraction * cur.durationSec)).catch(() => setHeld(null));
+      settle.current = setTimeout(() => setHeld(null), SEEK_SETTLE_MS);
+    },
   );
+  const pct = held === null ? cur.pct : `${held * 100}%`;
 
   const bar = (
     /* While scrubbing the fill must not animate: a transition on `width` fights the finger and the knob
@@ -149,8 +173,8 @@ export function Timeline({ cur, bare = false }: { cur: Cur; bare?: boolean }) {
        * from.
        */}
       <span className="cx-bar-rail" key={`${cur.title}|${cur.durationSec}`}>
-        <span className="cx-bar-fill" style={{ width: cur.pct }} />
-        <span className="cx-bar-knob" style={{ left: cur.pct }} />
+        <span className="cx-bar-fill" style={{ width: pct }} />
+        <span className="cx-bar-knob" style={{ left: pct }} />
       </span>
     </div>
   );

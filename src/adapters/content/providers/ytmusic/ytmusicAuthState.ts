@@ -124,6 +124,10 @@ export function scheduleYtMusicCookieCheck(bridgeId: string, cookie: string | un
       try {
         const verdict = await verifyYtMusicCookie(value);
         recordYtMusicAuth(id, verdict.state, verdict.message);
+        // Unreachable is not a verdict; let the next refresh ask again.
+        if (verdict.state === 'unknown') {
+          checksByBridgeId.delete(id);
+        }
       } catch (err) {
         // Never a startup failure: an unreachable YouTube says nothing about the cookie.
         log.debug('ytmusic background cookie check failed', {

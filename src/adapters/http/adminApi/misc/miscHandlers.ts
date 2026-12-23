@@ -1,6 +1,4 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { createWriteStream, promises as fs, existsSync, readFileSync } from 'node:fs';
 import https from 'node:https';
 import os from 'node:os';
@@ -29,7 +27,6 @@ import { loxonePairingMonitor } from '@/adapters/loxone/pairingMonitor';
 import { currentTimezone, localIsoTimestamp, utcOffset } from '@/shared/time/timezone';
 import type { AudioserverCorePeerRegistry } from '@/adapters/discovery/audioserverCorePeerRegistry';
 import { buildAudioServersList } from '@/adapters/discovery/audioServersList';
-import { defaultConfig } from '@/adapters/http/adminApi/config/configHandlers';
 import { fetchUpstreamJson } from '@/adapters/http/adminApi/misc/upstreamJson';
 import {
   bundleAssetUrl,
@@ -37,6 +34,13 @@ import {
   type ReleaseChannel,
   type ResolvedBundleRelease,
 } from '@/shared/bundleRelease';
+import { moveDir, pathExists } from '@/adapters/http/adminApi/misc/bundleFiles';
+import { runCommand } from '@/adapters/http/adminApi/misc/runCommand';
+import {
+  installServerBundle,
+  isServerDowngrade,
+  readStagedServerVersion,
+} from '@/adapters/http/adminApi/misc/serverBundleInstall';
 import { createUpdateChecker } from '@/adapters/http/adminApi/misc/updateCheck';
 
 const ADDON_PACKAGE_PREFIX = '@audioserver/node-';
@@ -58,7 +62,11 @@ function ttlFromEnv(name: string, fallbackMs: number): number {
  */
 const updateChecker = createUpdateChecker({
   fetchJson: fetchUpstreamJson,
-  declaredPackages: () => readDeclaredAddonPackages(),
+  // Not the bundled ones: a version under their name on npm is somebody else's package.
+  declaredPackages: () =>
+    Object.fromEntries(
+      Object.entries(readDeclaredAddonPackages()).filter(([, range]) => !range.startsWith('file:')),
+    ),
   githubTtlMs: ttlFromEnv('UPDATE_CHECK_GITHUB_TTL_S', 15 * 60 * 1000),
   npmTtlMs: ttlFromEnv('UPDATE_CHECK_NPM_TTL_S', 60 * 1000),
 });
@@ -104,21 +112,10 @@ type ServerUpdateResult = {
   willRestart?: boolean;
   updatedAt?: string;
   error?: string;
-};
-
-type ComponentPackageUpdateRequest = {
-  name?: string;
-  version?: string;
-};
-
-type ComponentPackageUpdateResult = {
-  ok: boolean;
-  name: string;
-  requestedVersion: string | null;
-  installed: string | null;
-  declared: string | null;
-  updatedAt?: string;
-  error?: string;
+  /** The channel's newest release is not newer than what runs here; answered with a 409. */
+  reason?: 'not-newer';
+  /** The same text as `error`, under the key the Admin UI's error handler reads. */
+  message?: string;
 };
 
 export type RuntimeConfigSlice = {
@@ -163,12 +160,11 @@ function webBundleFailureStatus(result: AdminUiUpdateResult): number {
 }
 
 export function buildMiscRoutes(deps: MiscHandlerDeps): Route[] {
-  // In-flight gates — captured by handler closures so /adminui/update and
-  // /components/update reject overlapping requests with 409.
+  // In-flight gates — captured by handler closures so the update routes reject
+  // overlapping requests with 409.
   let adminUiUpdateInFlight: Promise<AdminUiUpdateResult> | null = null;
   let playerUpdateInFlight: Promise<AdminUiUpdateResult> | null = null;
   let serverUpdateInFlight: Promise<ServerUpdateResult> | null = null;
-  let componentPackageUpdateInFlight: Promise<ComponentPackageUpdateResult> | null = null;
   const containerized = detectContainerized();
 
   return [
@@ -228,12 +224,13 @@ export function buildMiscRoutes(deps: MiscHandlerDeps): Route[] {
       method: 'POST',
       pattern: /^\/adminui\/update$/,
       handler: async (req, res) => {
-        if (adminUiUpdateInFlight) {
-          deps.sendJson(res, 409, { error: 'adminui-update-in-progress' });
-          return;
-        }
         const body = (await deps.readJsonBody(req, res)) as AdminUiUpdateRequest | null;
         if (res.writableEnded) {
+          return;
+        }
+        // After the body: two requests could both pass a check made before it.
+        if (adminUiUpdateInFlight) {
+          deps.sendJson(res, 409, { error: 'adminui-update-in-progress' });
           return;
         }
         const release = typeof body?.release === 'string' ? body.release.trim() : '';
@@ -257,12 +254,12 @@ export function buildMiscRoutes(deps: MiscHandlerDeps): Route[] {
       method: 'POST',
       pattern: /^\/player\/update$/,
       handler: async (req, res) => {
-        if (playerUpdateInFlight) {
-          deps.sendJson(res, 409, { error: 'player-update-in-progress' });
-          return;
-        }
         const body = (await deps.readJsonBody(req, res)) as AdminUiUpdateRequest | null;
         if (res.writableEnded) {
+          return;
+        }
+        if (playerUpdateInFlight) {
+          deps.sendJson(res, 409, { error: 'player-update-in-progress' });
           return;
         }
         const release = typeof body?.release === 'string' ? body.release.trim() : '';
@@ -286,12 +283,12 @@ export function buildMiscRoutes(deps: MiscHandlerDeps): Route[] {
       method: 'POST',
       pattern: /^\/server\/update$/,
       handler: async (req, res) => {
-        if (serverUpdateInFlight) {
-          deps.sendJson(res, 409, { error: 'server-update-in-progress' });
-          return;
-        }
         const body = (await deps.readJsonBody(req, res)) as AdminUiUpdateRequest | null;
         if (res.writableEnded) {
+          return;
+        }
+        if (serverUpdateInFlight) {
+          deps.sendJson(res, 409, { error: 'server-update-in-progress' });
           return;
         }
         const release = typeof body?.release === 'string' ? body.release.trim() : '';
@@ -303,7 +300,7 @@ export function buildMiscRoutes(deps: MiscHandlerDeps): Route[] {
         try {
           const result = await task;
           if (!result.ok) {
-            deps.sendJson(res, 500, result);
+            deps.sendJson(res, result.reason === 'not-newer' ? 409 : 500, result);
             return;
           }
           deps.sendJson(res, 200, result);
@@ -321,50 +318,13 @@ export function buildMiscRoutes(deps: MiscHandlerDeps): Route[] {
     {
       method: 'POST',
       pattern: /^\/components\/update$/,
-      handler: async (req, res) => {
-        if (componentPackageUpdateInFlight) {
-          deps.sendJson(res, 409, { error: 'component-update-in-progress' });
-          return;
-        }
-        const body = (await deps.readJsonBody(req, res)) as ComponentPackageUpdateRequest | null;
-        if (res.writableEnded) {
-          return;
-        }
-        const name = typeof body?.name === 'string' ? body.name.trim() : '';
-        const requestedVersionRaw = typeof body?.version === 'string' ? body.version.trim() : '';
-        if (!name) {
-          deps.sendJson(res, 400, { error: 'component-name-required' });
-          return;
-        }
-        const declaredPackages = readDeclaredAddonPackages();
-        if (!Object.prototype.hasOwnProperty.call(declaredPackages, name)) {
-          deps.sendJson(res, 400, { error: 'component-not-declared' });
-          return;
-        }
-        if (!name.startsWith(ADDON_PACKAGE_PREFIX)) {
-          deps.sendJson(res, 400, { error: 'invalid-component-package' });
-          return;
-        }
-        const requestedVersion = requestedVersionRaw || null;
-        if (requestedVersion && !/^[0-9A-Za-z.+_-]+$/.test(requestedVersion)) {
-          deps.sendJson(res, 400, { error: 'invalid-component-version' });
-          return;
-        }
-        const task = performComponentPackageUpdate(name, requestedVersion, deps);
-        componentPackageUpdateInFlight = task;
-        try {
-          const result = await task;
-          if (!result.ok) {
-            deps.sendJson(res, 500, result);
-            return;
-          }
-          deps.sendJson(res, 200, result);
-        } finally {
-          if (componentPackageUpdateInFlight === task) {
-            componentPackageUpdateInFlight = null;
-          }
-        }
-      },
+      // The components ship inside the server bundle. They are not published anywhere, so asking
+      // the npm registry for them would run the code of whoever registered the name.
+      handler: (_req, res) =>
+        deps.sendJson(res, 409, {
+          error: 'component-bundled',
+          message: 'Components are part of the server. Update the server to update them.',
+        }),
     },
     {
       method: 'GET',
@@ -400,7 +360,7 @@ export function buildMiscRoutes(deps: MiscHandlerDeps): Route[] {
     {
       method: 'GET',
       pattern: /^\/logs\/stream$/,
-      handler: (req, res) => handleLogsStream(req, res),
+      handler: (req, res) => handleLogsStream(req, res, deps),
     },
     { method: 'GET', pattern: /^\/groups$/, handler: (_req, res) => handleGroups(res, deps) },
     {
@@ -629,7 +589,28 @@ function handleLogsSnapshot(res: ServerResponse, deps: MiscHandlerDeps): void {
   }
 }
 
-function handleLogsStream(req: IncomingMessage, res: ServerResponse): void {
+/** Longer than a page reload or a reconnecting stream takes. */
+const LOG_LEVEL_RESTORE_MS = 60_000;
+let openLogStreams = 0;
+let logLevelRestore: NodeJS.Timeout | null = null;
+/** Whether a log viewer changed the level, so there is something to undo. */
+let raisedLogLevel = false;
+
+/** Ends what the log viewer asked for once nobody is watching any more. */
+function scheduleLogLevelRestore(deps: MiscHandlerDeps): void {
+  if (logLevelRestore) clearTimeout(logLevelRestore);
+  logLevelRestore = null;
+  if (!raisedLogLevel || openLogStreams > 0) return;
+  logLevelRestore = setTimeout(() => {
+    logLevelRestore = null;
+    raisedLogLevel = false;
+    // The same fallback the start uses.
+    logManager.configure({ level: deps.configPort.getConfig().system?.logging?.consoleLevel ?? 'info' });
+  }, LOG_LEVEL_RESTORE_MS);
+  logLevelRestore.unref();
+}
+
+function handleLogsStream(req: IncomingMessage, res: ServerResponse, deps: MiscHandlerDeps): void {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache',
@@ -651,7 +632,14 @@ function handleLogsStream(req: IncomingMessage, res: ServerResponse): void {
     res.write(`data: ${JSON.stringify(entry)}\n\n`);
   });
 
+  openLogStreams += 1;
+  scheduleLogLevelRestore(deps);
+  let closed = false;
   const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    openLogStreams -= 1;
+    scheduleLogLevelRestore(deps);
     unsubscribe();
     clearInterval(heartbeat);
     if (!res.writableEnded) {
@@ -677,23 +665,12 @@ async function handleLogLevelUpdate(
     deps.sendJson(res, 400, { error: 'invalid-log-level' });
     return;
   }
-  try {
-    await deps.configPort.updateConfig((cfg) => {
-      if (!cfg.system) {
-        cfg.system = defaultConfig().system;
-      }
-      if (!cfg.system.logging) {
-        cfg.system.logging = { consoleLevel: level, fileLevel: 'none' };
-      } else {
-        cfg.system.logging.consoleLevel = level;
-      }
-    });
-    logManager.configure({ level });
-    deps.sendJson(res, 204, {});
-  } catch (err) {
-    deps.log.warn('log level update failed', { err });
-    deps.sendJson(res, 500, { error: 'log-level-update-failed' });
-  }
+  // For as long as the log is being watched, not for good: opening the log screen asks for
+  // everything, and storing that left the server writing at its noisiest from then on.
+  logManager.configure({ level });
+  raisedLogLevel = true;
+  scheduleLogLevelRestore(deps);
+  deps.sendJson(res, 204, {});
 }
 
 function parseLogLevel(value: unknown): LogLevel | null {
@@ -1024,7 +1001,9 @@ async function performWebBundleUpdate(
 
 const SERVER_REPO = 'francesco2005-98/audioserver';
 const SERVER_ASSET = 'server-dist.tgz';
-const SERVER_MANIFESTS = ['package.json', 'package-lock.json'] as const;
+/** Generous, since a small board on a slow line may build an addon; endless is what it must not be. */
+const NPM_TIMEOUT_MS = 20 * 60_000;
+const TAR_TIMEOUT_MS = 5 * 60_000;
 
 /** True when a native (non-container) deployment runs under a supervisor that
  *  restarts the process on exit (systemd `Restart=`, pm2, …). Set explicitly so
@@ -1038,14 +1017,6 @@ function isRestartSupervised(): boolean {
  *  starts a fresh process against the freshly-swapped dist. */
 function scheduleRestart(): void {
   setTimeout(() => process.exit(0), 500).unref();
-}
-
-function fileSha256(path: string): string | null {
-  try {
-    return createHash('sha256').update(readFileSync(path)).digest('hex');
-  } catch {
-    return null;
-  }
 }
 
 type ResolvedRelease = { release: string; distUrl: string; channel: ReleaseChannel | 'pinned' };
@@ -1128,14 +1099,14 @@ async function resolveServerRelease(releaseOverride: string | undefined): Promis
 }
 
 /**
- * Updates the server core in place: downloads server-dist.tgz (dist/ + manifests),
- * atomically swaps dist/, overwrites the package manifests, and — only when the
- * lockfile changed — runs `npm install --omit=dev` to resync node_modules. On any
- * failure it rolls dist/ and the manifests back. The running process keeps its
- * in-memory code; the new code only loads after the restart signalled by the
- * caller. Mirrors the web-bundle swap (performWebBundleUpdate) but placement
- * differs: the tarball carries files at two levels (dist/ + root manifests), so
- * it gets its own orchestration rather than the generic whole-dir move.
+ * Updates the server core in place: downloads server-dist.tgz (dist/, packages/ and the
+ * manifests) and hands it to {@link installServerBundle}, which swaps it in as a whole or not
+ * at all. The new code only loads after the restart signalled by the caller.
+ *
+ * `npm install`, not `npm ci`: ci deletes node_modules and installs every package again, which
+ * rebuilds every native addon. The runtime image has no compiler, so an addon without a prebuild
+ * for the platform (utf-8-validate on arm64) would fail the whole update. install against the
+ * same lockfile only touches the packages that changed.
  */
 async function performServerUpdate(
   releaseOverride: string | undefined,
@@ -1145,19 +1116,11 @@ async function performServerUpdate(
   const root = process.cwd();
   const targetDir = join(root, 'dist');
   const stagingDir = join(root, `server-staging-${Date.now()}`);
-  const backupDir = join(root, `server-backup-${Date.now()}`);
-  const manifestBackup = join(root, `server-manifest-backup-${Date.now()}`);
   const archivePath = join(os.tmpdir(), `server-dist-${Date.now()}.tgz`);
 
   // Resolved inside the try so a failed channel lookup yields a clean error result.
   let release = (releaseOverride ?? process.env.SERVER_RELEASE ?? 'latest').trim() || 'latest';
   let distUrl = '';
-  let distBackupCreated = false;
-  let manifestBackupCreated = false;
-
-  // Capture the deployed lockfile hash before anything is overwritten, so we can
-  // tell afterwards whether dependencies actually changed.
-  const prevLockHash = fileSha256(join(root, 'package-lock.json'));
 
   try {
     const resolved = await resolveServerRelease(releaseOverride);
@@ -1171,62 +1134,38 @@ async function performServerUpdate(
 
     await downloadBundle(distUrl, archivePath);
     await extractBundle(archivePath, stagingDir);
-    await fs.rm(archivePath, { force: true }).catch(() => {});
 
-    const stagedDist = join(stagingDir, 'dist');
-    if (!(await pathExists(stagedDist))) {
-      throw new Error('server bundle missing dist/ directory');
-    }
-
-    // 1. Atomic dist swap with backup.
-    if (await pathExists(targetDir)) {
-      await fs.rm(backupDir, { recursive: true, force: true });
-      await moveDir(targetDir, backupDir);
-      distBackupCreated = true;
-    }
-    await moveDir(stagedDist, targetDir);
-
-    // 2. Overwrite the package manifests, backing up the current ones first.
-    await fs.mkdir(manifestBackup, { recursive: true });
-    for (const file of SERVER_MANIFESTS) {
-      const staged = join(stagingDir, file);
-      if (!(await pathExists(staged))) continue;
-      const current = join(root, file);
-      if (await pathExists(current)) {
-        await fs.cp(current, join(manifestBackup, file));
-        manifestBackupCreated = true;
-      }
-      await fs.cp(staged, current);
+    // A pinned release is somebody's explicit choice, a step back included.
+    const running = readPackageVersion();
+    const staged = readStagedServerVersion(stagingDir);
+    if (resolved.channel !== 'pinned' && isServerDowngrade(running, staged, isDevBuild())) {
+      const message = `The newest ${resolved.channel} release is ${staged}, and this server already runs ${running}. Nothing was changed.`;
+      deps.log.warn('server update refused, the release is not newer', { running, staged });
+      return {
+        ok: false,
+        reason: 'not-newer',
+        error: message,
+        message,
+        restartRequired: false,
+        willRestart: false,
+        release,
+        distUrl,
+        targetDir,
+      };
     }
 
-    // 3. Resync node_modules only when the lockfile actually changed.
-    const newLockHash = fileSha256(join(root, 'package-lock.json'));
-    const depsChanged = !!newLockHash && newLockHash !== prevLockHash;
-    if (depsChanged) {
-      // `npm install`, not `npm ci`: ci deletes node_modules and installs every
-      // package again, which rebuilds every native addon. The runtime image has
-      // no compiler, so an addon without a prebuild for the platform (utf-8-validate
-      // on arm64) fails the whole update, and a failure halfway leaves the server
-      // without the modules it is running on. install against the same lockfile
-      // only touches the packages that changed.
-      deps.log.info('server update: lockfile changed, running npm install', {});
-      const { code, stderr } = await spawnForCompletion(
-        'npm',
-        ['install', '--omit=dev', '--no-audit', '--no-fund'],
-        root,
-      );
-      if (code !== 0) {
-        throw new Error(stderr.trim() || `npm install exited with code ${code}`);
-      }
-    }
-
-    await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
-    if (distBackupCreated) {
-      await fs.rm(backupDir, { recursive: true, force: true }).catch(() => {});
-    }
-    if (manifestBackupCreated) {
-      await fs.rm(manifestBackup, { recursive: true, force: true }).catch(() => {});
-    }
+    const { depsChanged } = await installServerBundle({
+      root,
+      stagingDir,
+      installDependencies: () => {
+        deps.log.info('server update: lockfile changed, running npm install', {});
+        return runCommand('npm', ['install', '--omit=dev', '--no-audit', '--no-fund'], {
+          cwd: root,
+          timeoutMs: NPM_TIMEOUT_MS,
+        });
+      },
+      log: deps.log,
+    });
 
     deps.log.info('server update finished', { release, depsChanged, willRestart });
     return {
@@ -1242,34 +1181,6 @@ async function performServerUpdate(
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     deps.log.warn('server update failed', { release, distUrl, message });
-
-    await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
-    await fs.rm(archivePath, { force: true }).catch(() => {});
-
-    if (distBackupCreated) {
-      try {
-        await fs.rm(targetDir, { recursive: true, force: true });
-        await moveDir(backupDir, targetDir);
-      } catch (rollbackErr) {
-        const rollbackMessage =
-          rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr);
-        deps.log.warn('server dist rollback failed', { rollbackMessage });
-      }
-    }
-    if (manifestBackupCreated) {
-      try {
-        for (const file of SERVER_MANIFESTS) {
-          const bak = join(manifestBackup, file);
-          if (await pathExists(bak)) await fs.cp(bak, join(root, file));
-        }
-        await fs.rm(manifestBackup, { recursive: true, force: true });
-      } catch (rollbackErr) {
-        const rollbackMessage =
-          rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr);
-        deps.log.warn('server manifest rollback failed', { rollbackMessage });
-      }
-    }
-
     return {
       ok: false,
       error: message,
@@ -1279,58 +1190,9 @@ async function performServerUpdate(
       distUrl,
       targetDir,
     };
-  }
-}
-
-async function performComponentPackageUpdate(
-  name: string,
-  requestedVersion: string | null,
-  deps: MiscHandlerDeps,
-): Promise<ComponentPackageUpdateResult> {
-  const packageSpec = requestedVersion ? `${name}@${requestedVersion}` : `${name}@latest`;
-  deps.log.info('component update started', { packageSpec });
-
-  try {
-    const { code, stderr } = await spawnForCompletion(
-      'npm',
-      ['install', packageSpec, '--no-audit', '--no-fund'],
-      process.cwd(),
-    );
-    if (code !== 0) {
-      const message = stderr.trim() || `npm exited with code ${code}`;
-      deps.log.warn('component update failed', { packageSpec, message });
-      return {
-        ok: false,
-        name,
-        requestedVersion,
-        installed: readInstalledPackageVersion(name),
-        declared: readDeclaredAddonPackages()[name] ?? null,
-        error: message,
-      };
-    }
-
-    const installed = readInstalledPackageVersion(name);
-    const declared = readDeclaredAddonPackages()[name] ?? null;
-    deps.log.info('component update finished', { packageSpec, installed, declared });
-    return {
-      ok: true,
-      name,
-      requestedVersion,
-      installed,
-      declared,
-      updatedAt: new Date().toISOString(),
-    };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    deps.log.warn('component update failed', { packageSpec, message });
-    return {
-      ok: false,
-      name,
-      requestedVersion,
-      installed: readInstalledPackageVersion(name),
-      declared: readDeclaredAddonPackages()[name] ?? null,
-      error: message,
-    };
+  } finally {
+    await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+    await fs.rm(archivePath, { force: true }).catch(() => {});
   }
 }
 
@@ -1362,94 +1224,14 @@ async function downloadBundle(url: string, dest: string, redirects = 0): Promise
     );
 
     request.on('error', rejectOuter);
+    // Idle time, not total time. A stalled download would otherwise leave the update "in
+    // progress", and every further attempt refused, until the server is restarted.
+    request.setTimeout(30_000, () =>
+      request.destroy(new Error(`Download stalled for ${url}`)),
+    );
   });
-}
-
-async function moveDir(sourceDir: string, targetDir: string): Promise<void> {
-  try {
-    await fs.rename(sourceDir, targetDir);
-    return;
-  } catch (err) {
-    if (!isCrossDeviceRenameError(err)) {
-      throw err;
-    }
-  }
-
-  await fs.rm(targetDir, { recursive: true, force: true });
-  await fs.cp(sourceDir, targetDir, { recursive: true });
-  await fs.rm(sourceDir, { recursive: true, force: true });
 }
 
 async function extractBundle(archive: string, dest: string): Promise<void> {
-  await new Promise<void>((resolveOuter, rejectOuter) => {
-    const proc = spawn('tar', ['-xzf', archive, '-C', dest], {
-      stdio: ['ignore', 'ignore', 'pipe'],
-    });
-
-    let stderr = '';
-    if (proc.stderr) {
-      proc.stderr.on('data', (chunk) => {
-        stderr += chunk.toString();
-      });
-    }
-
-    proc.on('close', (code) => {
-      if (code === 0) {
-        resolveOuter();
-      } else {
-        const suffix = stderr.trim() ? `: ${stderr.trim()}` : '';
-        rejectOuter(new Error(`tar exited with code ${code}${suffix}`));
-      }
-    });
-    proc.on('error', rejectOuter);
-  });
-}
-
-async function spawnForCompletion(
-  command: string,
-  args: string[],
-  cwd: string,
-): Promise<{ code: number; stdout: string; stderr: string }> {
-  return new Promise((resolveOuter, rejectOuter) => {
-    const proc = spawn(command, args, {
-      cwd,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-
-    let stdout = '';
-    let stderr = '';
-    if (proc.stdout) {
-      proc.stdout.on('data', (chunk) => {
-        stdout += chunk.toString();
-      });
-    }
-    if (proc.stderr) {
-      proc.stderr.on('data', (chunk) => {
-        stderr += chunk.toString();
-      });
-    }
-
-    proc.on('close', (code) => {
-      resolveOuter({ code: code ?? 1, stdout, stderr });
-    });
-    proc.on('error', rejectOuter);
-  });
-}
-
-async function pathExists(targetPath: string): Promise<boolean> {
-  try {
-    await fs.access(targetPath);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function isCrossDeviceRenameError(err: unknown): boolean {
-  return (
-    !!err &&
-    typeof err === 'object' &&
-    'code' in err &&
-    (err as NodeJS.ErrnoException).code === 'EXDEV'
-  );
+  await runCommand('tar', ['-xzf', archive, '-C', dest], { timeoutMs: TAR_TIMEOUT_MS });
 }

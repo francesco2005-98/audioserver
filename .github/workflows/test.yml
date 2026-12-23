@@ -1,0 +1,56 @@
+name: Tests
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Use Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: package-lock.json
+      - name: Pin npm
+        run: |
+          corepack enable
+          corepack prepare npm@11.8.0 --activate
+          npm -v
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      # Also installs and builds the Admin UI and the player, which the checks below need.
+      - name: Build
+        run: npm run build
+
+      - name: Run tests
+        run: npm test
+
+      - name: Check the Admin UI
+        working-directory: ui/admin
+        # The style audit only reports for now: `audit:ui:strict` still has open findings.
+        run: |
+          npm run typecheck
+          npm run audit:ui
+
+      - name: Check the player
+        working-directory: ui/player
+        run: npm run typecheck

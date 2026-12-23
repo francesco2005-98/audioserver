@@ -101,6 +101,11 @@ export class SqueezeliteOutput implements ZoneOutput {
   private lastGroupLeaderId: number | null = null;
   private lastGrouped = false;
   private stoppingAfterDrop = false;
+  /** Bumped by play, pause, stop and dispose; a play waiting for its player checks it. */
+  private transportToken = 0;
+  private disposed = false;
+  /** The connection the zone volume was last put on; a new one starts at its own default. */
+  private volumeAssertedPlayer: SlimClient | null = null;
   private latencyMs: number;
 
   constructor(
@@ -115,7 +120,7 @@ export class SqueezeliteOutput implements ZoneOutput {
     this.unsubscribe = this.ports.squeezeliteCore.subscribe((event) => this.handleEvent(event));
     this.syncGroupState();
     this.unsubscribeGroups = this.ports.groupTracker.onGroupChanged(() => {
-      void this.handleGroupChanged();
+      this.runDetached('group change', this.handleGroupChanged());
     });
     this.ports.squeezeliteGroup.register({
       zoneId: this.zoneId,
@@ -150,7 +155,12 @@ export class SqueezeliteOutput implements ZoneOutput {
       this.ports.outputHandlers.onOutputError(this.zoneId, 'squeezelite no source');
       return;
     }
+    const token = (this.transportToken += 1);
     const player = await this.ensurePlayer();
+    // Waiting for the player takes up to eight seconds; a stop or pause meanwhile wins.
+    if (token !== this.transportToken) {
+      return;
+    }
     if (!player) {
       this.ports.outputHandlers.onOutputError(this.zoneId, 'squeezelite no player');
       return;
@@ -279,6 +289,7 @@ export class SqueezeliteOutput implements ZoneOutput {
   }
 
   public async pause(_session: PlaybackSession | null): Promise<void> {
+    this.transportToken += 1;
     this.clearPendingAutostart();
     const group = this.ports.groupTracker.getGroupByZone(this.zoneId);
     // Only a slimproto sync-group is paused as a whole. In a mixed group this zone
@@ -340,6 +351,7 @@ export class SqueezeliteOutput implements ZoneOutput {
   }
 
   public async stop(_session: PlaybackSession | null): Promise<void> {
+    this.transportToken += 1;
     this.clearPendingAutostart();
     const group = this.ports.groupTracker.getGroupByZone(this.zoneId);
     if (group && this.ports.squeezeliteGroup.isSyncGroup(this.zoneId)) {
@@ -404,6 +416,8 @@ export class SqueezeliteOutput implements ZoneOutput {
   }
 
   public dispose(): void {
+    this.disposed = true;
+    this.transportToken += 1;
     this.clearPendingAutostart();
     this.unsubscribe();
     this.unsubscribeGroups();
@@ -534,8 +548,9 @@ export class SqueezeliteOutput implements ZoneOutput {
     if (event.type === EventType.PLAYER_CONNECTED || event.type === EventType.PLAYER_NAME_RECEIVED) {
       // If this is a grouped member and the leader is already playing, start pulling the leader stream.
       // Note: this may not be perfectly in sync until the next explicit group change/resync.
-      void this.maybeJoinLeader('player_connected');
-      void this.maybeResumeAfterReconnect();
+      this.assertZoneVolume(player);
+      this.runDetached('group join', this.maybeJoinLeader('player_connected'));
+      this.runDetached('resume after reconnect', this.maybeResumeAfterReconnect());
     }
     if (event.type === EventType.PLAYER_DISCONNECTED) {
       this.lastStatus = 'stopped';
@@ -556,6 +571,35 @@ export class SqueezeliteOutput implements ZoneOutput {
     if (event.type === EventType.PLAYER_DECODER_ERROR) {
       this.ports.outputHandlers.onOutputError(this.zoneId, 'squeezelite decode');
     }
+  }
+
+  /**
+   * Put the zone's volume on a player that just connected.
+   *
+   * SlimProto starts every connection at a level of its own (50), and a volume set while the
+   * player was away reached nobody, so it came back at a level the zone did not have.
+   */
+  private assertZoneVolume(player: SlimClient): void {
+    if (this.volumeAssertedPlayer === player) {
+      return;
+    }
+    const volume = this.ports.zoneManager.getZoneState(this.zoneId)?.volume;
+    if (typeof volume !== 'number') {
+      return;
+    }
+    this.volumeAssertedPlayer = player;
+    this.runDetached('volume after connect', this.setVolume(volume));
+  }
+
+  /** Await work an event started, so that a player dropping mid-command is not left unhandled. */
+  private runDetached(what: string, work: Promise<unknown>): void {
+    void work.catch((error) => {
+      this.log.debug('squeezelite event handling failed', {
+        zoneId: this.zoneId,
+        what,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    });
   }
 
   /**
@@ -605,7 +649,7 @@ export class SqueezeliteOutput implements ZoneOutput {
       return;
     }
     const player = await this.ensurePlayer();
-    if (!player) {
+    if (!player || this.disposed) {
       return;
     }
     const streamUrl = this.buildStreamUrl(leaderSession, groupInfo);
@@ -697,8 +741,9 @@ export class SqueezeliteOutput implements ZoneOutput {
       return;
     }
     this.lastResumeAt = now;
+    const token = this.transportToken;
     const player = await this.ensurePlayer();
-    if (!player) {
+    if (!player || token !== this.transportToken) {
       return;
     }
     // Already playing means the client re-opened the stream itself; leave it alone.
@@ -736,7 +781,7 @@ export class SqueezeliteOutput implements ZoneOutput {
       return false;
     }
     const player = await this.ensurePlayer();
-    if (!player) {
+    if (!player || this.disposed) {
       return false;
     }
     // Avoid repeated playUrl spam when we get multiple group/connection events in a short window.

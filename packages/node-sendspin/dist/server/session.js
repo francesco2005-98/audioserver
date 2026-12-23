@@ -2761,7 +2761,8 @@ export class SendspinSession {
     }
     closeWith(code, reason) {
         try {
-            this.ws.close(code, reason);
+            // A close reason is limited to 123 bytes and `reason` can quote the peer.
+            this.ws.close(code, reason === undefined ? undefined : truncateUtf8(reason, 123));
         }
         catch {
             /* ignore */

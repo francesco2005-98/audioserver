@@ -86,6 +86,8 @@ const SPOTIFY_ROOT_FOLDERS: ReadonlyArray<{
 
 const SPOTIFY_API_BASE = 'https://api.spotify.com/v1';
 const SPOTIFY_HTTP_TIMEOUT_MS = 10_000;
+/** Longer than an API call: giving up on a refresh that did arrive loses the rotated token. */
+const SPOTIFY_TOKEN_TIMEOUT_MS = 30_000;
 /** Every paged Web API endpoint caps `limit` at 50 and answers 400 "Invalid limit" above it. */
 const SPOTIFY_PAGE_MAX = 50;
 /** Spotify's stable "Music" browse hub: the source for "Popular Playlists" (the
@@ -286,7 +288,8 @@ export class SpotifyAccountProvider implements ContentProvider {
    * Resolve a single track by id.
    */
   public async getTrack(trackId: string): Promise<ContentFolderItem | null> {
-    const id = (trackId || '').trim();
+    // The content layer names a service-native track as `track:<id>`.
+    const id = (trackId || '').trim().replace(/^track:/i, '');
     if (!id) {
       return null;
     }
@@ -372,7 +375,7 @@ export class SpotifyAccountProvider implements ContentProvider {
         );
         if (playlists.length) {
           const safeOffset = Math.max(0, offset || 0);
-          const safeLimit = Math.min(Math.max(limit || 20, 1), 50);
+          const safeLimit = Math.max(limit || 20, 1);
           const sliced = playlists.slice(safeOffset, safeOffset + safeLimit);
           return this.buildFolder(
             folderId,
@@ -391,7 +394,7 @@ export class SpotifyAccountProvider implements ContentProvider {
         );
         if (albums.length) {
           const safeOffset = Math.max(0, offset || 0);
-          const safeLimit = Math.min(Math.max(limit || 20, 1), 50);
+          const safeLimit = Math.max(limit || 20, 1);
           const sliced = albums.slice(safeOffset, safeOffset + safeLimit);
           return this.buildFolder(
             folderId,
@@ -439,13 +442,17 @@ export class SpotifyAccountProvider implements ContentProvider {
           await this.fetchAlbumTracks(normalized.id, offset, limit || 50),
           offset,
         );
-      case 'artistItem':
+      case 'artistItem': {
+        const content = await this.fetchArtistContent(normalized.id, limit || 20);
+        // The whole page comes at once and may be longer than `limit`. A client that goes on
+        // paging has to get what follows, not the same tracks again.
         return this.buildFolder(
           folderId,
           'Artist',
-          await this.fetchArtistContent(normalized.id, limit || 20),
+          offset > 0 ? { items: content.items.slice(offset), total: content.total } : content,
           offset,
         );
+      }
       case 'showItem':
         return this.buildFolder(
           folderId,
@@ -579,12 +586,15 @@ export class SpotifyAccountProvider implements ContentProvider {
     result: { items: ContentFolderItem[]; total?: number; sections?: ContentFolderSection[] },
     offset: number,
   ): ContentFolder {
+    // A total beyond this page can only come from Spotify; the fallbacks count the page itself.
+    const more = typeof result.total === 'number' && result.total > offset + result.items.length;
     return {
       id,
       name,
       service: 'spotify',
       start: offset,
       totalitems: typeof result.total === 'number' ? result.total : result.items.length,
+      ...(more ? { totalKnown: true } : {}),
       items: result.items,
       ...(result.sections?.length ? { sections: result.sections } : {}),
     };
@@ -720,7 +730,12 @@ export class SpotifyAccountProvider implements ContentProvider {
     offset: number,
     limit: number,
     fallbackLimit: number,
-    options?: { suppressWarn?: boolean },
+    options?: {
+      suppressWarn?: boolean;
+      params?: Record<string, string>;
+      /** Where the page sits in the response, for endpoints that wrap it in an object. */
+      select?: (data: any) => { items?: any[]; total?: number } | undefined;
+    },
   ): Promise<{ items: any[]; total?: number }> {
     const safeOffset = Math.max(0, offset || 0);
     const safeLimit = Math.max(1, limit || fallbackLimit);
@@ -730,10 +745,15 @@ export class SpotifyAccountProvider implements ContentProvider {
 
     while (fetched < safeLimit) {
       const pageLimit = Math.min(SPOTIFY_PAGE_MAX, safeLimit - fetched);
-      const data = await this.request<{ items?: any[]; total?: number }>(url, {
-        params: { offset: String(safeOffset + fetched), limit: String(pageLimit) },
+      const response = await this.request<{ items?: any[]; total?: number }>(url, {
+        params: {
+          ...options?.params,
+          offset: String(safeOffset + fetched),
+          limit: String(pageLimit),
+        },
         suppressWarn: options?.suppressWarn,
       });
+      const data = options?.select ? options.select(response) : response;
       if (total === undefined && typeof data?.total === 'number') {
         total = data.total;
       }
@@ -800,7 +820,9 @@ export class SpotifyAccountProvider implements ContentProvider {
     );
     const mapped: ContentFolderItem[] = [];
     for (const entry of data.items) {
-      const track = (entry as any)?.item ?? (entry as any)?.track ?? entry;
+      // A track Spotify has withdrawn stays in the list as `{ track: null }`.
+      const wrapped = Boolean(entry) && ('item' in entry || 'track' in entry);
+      const track = wrapped ? (entry.item ?? entry.track) : entry;
       if (track) {
         mapped.push(this.mapTrack(track));
       }
@@ -855,20 +877,14 @@ export class SpotifyAccountProvider implements ContentProvider {
     offset: number,
     limit: number,
   ): Promise<{ items: ContentFolderItem[]; total?: number }> {
-    const cappedLimit = Math.min(Math.max(limit || 50, 1), 50);
-    const data = await this.request<{ items?: any[]; total?: number }>(
-      `${SPOTIFY_API_BASE}/me/tracks`,
-      {
-        params: { offset: String(Math.max(0, offset || 0)), limit: String(cappedLimit) },
-        suppressWarn: true,
-      },
-    );
-    const items = Array.isArray(data?.items) ? data.items : [];
-    const mapped = items
+    const data = await this.fetchPaged(`${SPOTIFY_API_BASE}/me/tracks`, offset, limit, 50, {
+      suppressWarn: true,
+    });
+    const mapped = data.items
       .map((entry) => entry?.track)
       .filter(Boolean)
       .map((track) => this.mapTrack(track));
-    return { items: mapped, total: data?.total ?? mapped.length };
+    return { items: mapped, total: data.total ?? mapped.length };
   }
 
   private async fetchUserArtists(
@@ -955,40 +971,24 @@ export class SpotifyAccountProvider implements ContentProvider {
     offset: number,
     limit: number,
   ): Promise<{ items: ContentFolderItem[]; total?: number }> {
-    const cappedLimit = Math.min(Math.max(limit || 20, 1), 50);
-    const safeOffset = Math.max(0, offset || 0);
-
     // Primary view: saved episodes ("Your Episodes").
-    const episodes = await this.request<{ items?: any[]; total?: number }>(
-      `${SPOTIFY_API_BASE}/me/episodes`,
-      {
-        params: { offset: String(safeOffset), limit: String(cappedLimit) },
-        suppressWarn: false,
-      },
-    );
-    const episodeItems = Array.isArray(episodes?.items) ? episodes.items : [];
-    const mappedEpisodes = episodeItems
+    const episodes = await this.fetchPaged(`${SPOTIFY_API_BASE}/me/episodes`, offset, limit, 20);
+    const mappedEpisodes = episodes.items
       .map((entry) => entry?.episode)
       .filter(Boolean)
       .map((episode) => this.mapEpisode(episode));
-    if (mappedEpisodes.length) {
-      return { items: mappedEpisodes, total: episodes?.total ?? mappedEpisodes.length };
+    // Past the last saved episode the list has ended; it does not go on with shows.
+    if (mappedEpisodes.length || (offset > 0 && (episodes.total ?? 0) > 0)) {
+      return { items: mappedEpisodes, total: episodes.total ?? mappedEpisodes.length };
     }
 
     // Secondary view: followed/saved podcast shows.
-    const shows = await this.request<{ items?: any[]; total?: number }>(
-      `${SPOTIFY_API_BASE}/me/shows`,
-      {
-        params: { offset: String(safeOffset), limit: String(cappedLimit) },
-        suppressWarn: false,
-      },
-    );
-    const showItems = Array.isArray(shows?.items) ? shows.items : [];
-    const mappedShows = showItems
+    const shows = await this.fetchPaged(`${SPOTIFY_API_BASE}/me/shows`, offset, limit, 20);
+    const mappedShows = shows.items
       .map((entry) => entry?.show)
       .filter(Boolean)
       .map((show) => this.mapShow(show));
-    return { items: mappedShows, total: shows?.total ?? mappedShows.length };
+    return { items: mappedShows, total: shows.total ?? mappedShows.length };
   }
 
   private dedupeById(items: any[]): any[] {
@@ -1009,20 +1009,19 @@ export class SpotifyAccountProvider implements ContentProvider {
     limit: number,
   ): Promise<{ items: ContentFolderItem[]; total?: number }> {
     const market = (this.account.country || '').trim().toUpperCase();
-    const data = await this.request<{ albums?: { items?: any[]; total?: number } }>(
+    const data = await this.fetchPaged(
       `${SPOTIFY_API_BASE}/browse/new-releases`,
+      offset,
+      limit,
+      20,
       {
-        params: {
-          offset: String(Math.max(0, offset || 0)),
-          limit: String(Math.min(Math.max(limit || 20, 1), 50)),
-          ...(market ? { country: market } : {}),
-        },
+        params: market ? { country: market } : {},
+        select: (response) => response?.albums,
         suppressWarn: true,
       },
     );
-    const items = Array.isArray(data?.albums?.items) ? data.albums.items : [];
-    const mapped = items.filter(Boolean).map((album) => this.mapAlbum(album));
-    return { items: mapped, total: data?.albums?.total ?? mapped.length };
+    const mapped = data.items.filter(Boolean).map((album) => this.mapAlbum(album));
+    return { items: mapped, total: data.total ?? mapped.length };
   }
 
   private async fetchBrowseCategories(
@@ -1030,7 +1029,7 @@ export class SpotifyAccountProvider implements ContentProvider {
     limit: number,
   ): Promise<{ items: ContentFolderItem[]; total?: number }> {
     const safeOffset = Math.max(0, offset || 0);
-    const safeLimit = Math.min(Math.max(limit || 20, 1), 50);
+    const safeLimit = Math.max(limit || 20, 1);
 
     // Primary path: real editorial Genres & Moods via pathfinder (browsePage).
     // The Web API browse routes are dead since Feb 2026.
@@ -1070,7 +1069,7 @@ export class SpotifyAccountProvider implements ContentProvider {
       const entries = await pfCategoryEntries(session, browseUri);
       if (entries.length) {
         const safeOffset = Math.max(0, offset || 0);
-        const safeLimit = Math.min(Math.max(limit || 20, 1), 50);
+        const safeLimit = Math.max(limit || 20, 1);
         const sliced = entries.slice(safeOffset, safeOffset + safeLimit);
         return {
           items: sliced.map((entry) => this.mapMediaEntry(entry)),
@@ -1167,17 +1166,15 @@ export class SpotifyAccountProvider implements ContentProvider {
     if (!showId) {
       return { items: [], total: 0 };
     }
-    const cappedLimit = Math.min(Math.max(limit || 50, 1), 50);
-    const data = await this.request<{ items?: any[]; total?: number }>(
+    const data = await this.fetchPaged(
       `${SPOTIFY_API_BASE}/shows/${encodeURIComponent(showId)}/episodes`,
-      {
-        params: { offset: String(Math.max(0, offset || 0)), limit: String(cappedLimit) },
-        suppressWarn: true,
-      },
+      offset,
+      limit,
+      50,
+      { suppressWarn: true },
     );
-    const items = Array.isArray(data?.items) ? data.items : [];
-    const mapped = items.map((episode) => this.mapEpisode(episode));
-    return { items: mapped, total: data?.total ?? mapped.length };
+    const mapped = data.items.filter(Boolean).map((episode) => this.mapEpisode(episode));
+    return { items: mapped, total: data.total ?? mapped.length };
   }
 
   /**
@@ -1636,10 +1633,10 @@ export class SpotifyAccountProvider implements ContentProvider {
       return this.refreshPromise;
     }
 
-    this.refreshPromise = this.refreshAccessToken(refreshToken);
-    const token = await this.refreshPromise;
-    this.refreshPromise = null;
-    return token;
+    this.refreshPromise = this.refreshAccessToken(refreshToken).finally(() => {
+      this.refreshPromise = null;
+    });
+    return this.refreshPromise;
   }
 
   /**
@@ -1727,6 +1724,7 @@ export class SpotifyAccountProvider implements ContentProvider {
           method: 'POST',
           headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
           body,
+          signal: AbortSignal.timeout(SPOTIFY_TOKEN_TIMEOUT_MS),
         });
 
         if (!res.ok) {
@@ -1820,7 +1818,16 @@ export class SpotifyAccountProvider implements ContentProvider {
   }
 
   private async persistAccountPatch(patch: Partial<SpotifyAccountConfig>): Promise<void> {
-    const updated = await this.persistAccountState(this.account.id, patch);
+    // A rotated refresh token has to survive a failed save. Letting the error out sent the
+    // refresh into its retry with the token Spotify had just retired, which revokes the login.
+    let updated: SpotifyAccountConfig | null = null;
+    try {
+      updated = await this.persistAccountState(this.account.id, patch);
+    } catch (error) {
+      this.log.error('spotify account save failed; keeping the change in memory', {
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
     if (updated) {
       this.account = { ...this.account, ...updated } as SpotifyAccountState;
     } else {

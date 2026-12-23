@@ -11,6 +11,7 @@ import type { ZoneRepository } from '@/application/zones/ZoneRepository';
 import type { ZoneAudioHelpers } from '@/application/zones/internal/zoneAudioHelpers';
 import type { RadioParadiseBlockService } from '@/application/zones/radioparadise/radioParadiseBlockService';
 import type { CrossfadeController } from '@/application/zones/playback/crossfadeController';
+import { resolveNextQueueIndex } from '@/application/zones/playback/queueOps';
 import { handleEndOfTrack as handleEndOfTrackTransition } from '@/application/zones/playback/queueTransitions';
 
 export interface QueueAdvanceControllerDeps {
@@ -180,7 +181,7 @@ export class QueueAdvanceController {
           });
         });
     };
-    const nextIndex = ctx.queueController.nextIndex();
+    const nextIndex = resolveNextQueueIndex(ctx);
     if (nextIndex < 0) {
       return;
     }

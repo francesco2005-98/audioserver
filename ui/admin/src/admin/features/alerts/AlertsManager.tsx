@@ -1,6 +1,7 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
 import './AlertsManager.css';
+import { serverOrigin } from '../../config/apiConfig';
 import InlineState from '../../components/InlineState';
 import { useGlobalAlert } from '../../components/GlobalAlert';
 import { fetchAlertFiles, revertAlertFile, uploadAlertFile } from '../../services/alertsApi';
@@ -16,11 +17,6 @@ type AlertPlaybackRowProps = {
   onRevert: (alertId: string) => Promise<void>;
 };
 
-function getAlertFriendlyName(alertId: string): string {
-  if (alertId === 'firealarm') return 'Fire alarm';
-  return alertId.charAt(0).toUpperCase() + alertId.slice(1);
-}
-
 function AlertPlaybackRow({
   alert,
   saving,
@@ -31,6 +27,7 @@ function AlertPlaybackRow({
   onRevert,
 }: AlertPlaybackRowProps): JSX.Element {
   const { t } = useTranslation();
+  const name = t(`setup.alerts.names.${alert.id}`, alert.id);
   const audioRef = React.useRef<HTMLAudioElement | null>(null);
   const pendingSeekRef = React.useRef<number | null>(null);
   const [currentTime, setCurrentTime] = React.useState(0);
@@ -143,7 +140,10 @@ function AlertPlaybackRow({
       return;
     }
     onActivate(alert.id);
-    void audio.play();
+    void audio.play().catch(() => {
+      // Pausing while it is still loading rejects too; only a sound that cannot play is news.
+      if (audio.error) onDeactivate(alert.id);
+    });
   };
 
   const handleSeek = (value: number): void => {
@@ -171,7 +171,7 @@ function AlertPlaybackRow({
   return (
     <div className="alerts-item">
       <div className="alerts-item__header">
-        <span className="alerts-item__title">{getAlertFriendlyName(alert.id)}</span>
+        <span className="alerts-item__title">{name}</span>
         <span className="alerts-item__filename">{alert.filename}</span>
       </div>
       <div className="alerts-player">
@@ -179,7 +179,7 @@ function AlertPlaybackRow({
           type="button"
           className={`alerts-playbutton ${playing ? 'is-playing' : ''}`}
           onClick={togglePlayback}
-          aria-label={`${playing ? 'Pause' : 'Play'} ${getAlertFriendlyName(alert.id)}`}
+          aria-label={t(playing ? 'setup.alerts.pause' : 'setup.alerts.play', { name })}
         >
           {playing ? (
             <svg width="14" height="16" viewBox="0 0 14 16" aria-hidden="true" focusable="false">
@@ -200,13 +200,11 @@ function AlertPlaybackRow({
             step={0.5}
             value={sliderValue}
             onChange={(e) => handleSeek(Number(e.target.value))}
-            aria-label={`${getAlertFriendlyName(alert.id)} playback position`}
+            aria-label={t('setup.alerts.position', { name })}
           />
         </div>
       </div>
-      <audio ref={audioRef} src={alert.url} preload="auto" className="alerts-hidden-audio">
-        Your browser does not support the audio element.
-      </audio>
+      <audio ref={audioRef} src={alert.url} preload="auto" className="alerts-hidden-audio" />
       <div
         className={`alerts-dropzone ${dragActive ? 'is-active' : ''} ${saving ? 'is-disabled' : ''}`}
         onDragEnter={(event) => {
@@ -288,10 +286,18 @@ export default function AlertsManager(): JSX.Element {
     setLoadError(null);
     try {
       const payload = await fetchAlertFiles();
-      setAlerts(Array.isArray(payload.alerts) ? payload.alerts : []);
+      // The server lets these be cached for an hour under a name that never changes, so a replaced
+      // sound would go on playing as the old one. And they belong to the administered server.
+      setAlerts(
+        (Array.isArray(payload.alerts) ? payload.alerts : []).map((alert) => {
+          const url = new URL(alert.url, serverOrigin());
+          url.searchParams.set('v', String(Date.now()));
+          return { ...alert, url: url.toString() };
+        }),
+      );
     } catch (err) {
       setAlerts([]);
-      setLoadError(err instanceof Error ? err.message : 'Failed to load alerts');
+      setLoadError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
     }
@@ -309,14 +315,14 @@ export default function AlertsManager(): JSX.Element {
         const base64 = await fileToBase64(file);
         await uploadAlertFile(alertId, base64);
         await refresh();
-        pushAlert({ type: 'success', message: 'Alert updated successfully' });
+        pushAlert({ type: 'success', message: t('setup.alerts.updated') });
       } catch (err) {
-        pushAlert({ type: 'error', message: err instanceof Error ? err.message : 'Failed to update alert' });
+        pushAlert({ type: 'error', message: err instanceof Error ? err.message : String(err) });
       } finally {
         setSaving(false);
       }
     },
-    [pushAlert, refresh],
+    [pushAlert, refresh, t],
   );
 
   const handleRevert = React.useCallback(
@@ -325,14 +331,14 @@ export default function AlertsManager(): JSX.Element {
       try {
         await revertAlertFile(alertId);
         await refresh();
-        pushAlert({ type: 'success', message: 'Alert restored to original' });
+        pushAlert({ type: 'success', message: t('setup.alerts.restored') });
       } catch (err) {
-        pushAlert({ type: 'error', message: err instanceof Error ? err.message : 'Failed to revert alert' });
+        pushAlert({ type: 'error', message: err instanceof Error ? err.message : String(err) });
       } finally {
         setSaving(false);
       }
     },
-    [pushAlert, refresh],
+    [pushAlert, refresh, t],
   );
 
   return (
@@ -349,7 +355,7 @@ export default function AlertsManager(): JSX.Element {
           title={t('setup.alerts.loadFailed')}
           message={loadError}
           compact
-          action={{ label: 'Retry', onClick: () => void refresh(), variant: 'secondary' }}
+          action={{ label: t('setup.alerts.retry'), onClick: () => void refresh(), variant: 'secondary' }}
         />
       ) : alerts.length === 0 ? (
         <InlineState kind="empty" title={t('setup.alerts.empty')} compact />

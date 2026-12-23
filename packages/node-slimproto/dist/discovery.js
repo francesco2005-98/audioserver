@@ -72,6 +72,11 @@ export function startDiscovery(opts) {
             console.warn('Failed to join discovery multicast group', err);
         }
     });
+    socket.on('error', (err) => {
+        // Players can still be pointed at the server by address, so this is not fatal.
+        // eslint-disable-next-line no-console
+        console.warn('Slimproto discovery socket error', err);
+    });
     socket.on('message', (msg, rinfo) => {
         try {
             if (msg.length === 0)

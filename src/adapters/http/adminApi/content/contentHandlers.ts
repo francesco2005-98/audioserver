@@ -76,7 +76,7 @@ export function buildContentRoutes(deps: ContentHandlerDeps): Route[] {
     {
       method: 'POST',
       pattern: /^\/content\/library\/rescan$/,
-      handler: async (_req, res) => handleLibraryRescan(res, deps),
+      handler: (_req, res) => handleLibraryRescan(res, deps),
     },
     {
       method: 'GET',
@@ -636,14 +636,12 @@ async function handleLibraryStorageDelete(
   }
 }
 
-async function handleLibraryRescan(res: ServerResponse, deps: ContentHandlerDeps): Promise<void> {
-  try {
-    await deps.contentManager.rescanLibrary();
-    deps.sendJson(res, 202, { status: 'rescan-started' });
-  } catch (err) {
+/** Answers at once: a large library takes minutes, longer than a browser or proxy waits. */
+function handleLibraryRescan(res: ServerResponse, deps: ContentHandlerDeps): void {
+  deps.contentManager.rescanLibrary().catch((err: unknown) => {
     deps.log.warn('library rescan failed', { err });
-    deps.sendJson(res, 500, { error: 'library-rescan-failed' });
-  }
+  });
+  deps.sendJson(res, 202, { status: 'rescan-started' });
 }
 
 async function handleCustomRadioList(res: ServerResponse, deps: ContentHandlerDeps): Promise<void> {

@@ -119,7 +119,7 @@ export function AnalysisPanel({
    * Suppressed while the equalizer is overlaid (its handles own the surface) and while idle
    * (measuring silence reads `-60 dB` everywhere, which is a number pretending to be a fact).
    */
-  const [probe, setProbe] = useState<{ at: number; hz: number; db: number } | null>(null);
+  const [probe, setProbe] = useState<{ at: number; hz: number } | null>(null);
 
   /*
    * The display's box, measured — the curve is drawn in pixel space.
@@ -270,6 +270,10 @@ export function AnalysisPanel({
    * because a roof over a waveform is an *architectural* relationship and a peak hold is the same
    * measurement as the bars. The mark can say "rooms above, audio below"; a reading cannot.
    */
+  /** Read at render, not when the pointer last moved: a resting pointer measures the music going by. */
+  const probeDb = (at: number): number =>
+    toDb(bars[Math.min(bars.length - 1, Math.floor(at * bars.length))] ?? 0);
+
   const loudest = Math.max(analysis.left ?? 0, analysis.right ?? 0);
   const gainL = loudest > 0 ? (analysis.left ?? 0) / loudest : 1;
   const gainR = loudest > 0 ? (analysis.right ?? 0) / loudest : 1;
@@ -326,8 +330,7 @@ export function AnalysisPanel({
           }
           const rect = event.currentTarget.getBoundingClientRect();
           const at = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
-          const index = Math.min(bars.length - 1, Math.floor(at * bars.length));
-          setProbe({ at, hz: spectrumFrequency(at), db: toDb(bars[index] ?? 0) });
+          setProbe({ at, hz: spectrumFrequency(at) });
         }}
         onPointerLeave={() => setProbe(null)}
       >
@@ -431,11 +434,12 @@ export function AnalysisPanel({
           <>
             <span className="spectrum-cursor" style={{ left: `${probe.at * 100}%` }} aria-hidden="true" />
             <span className="spectrum-readout" style={{ left: `${Math.min(0.93, Math.max(0.07, probe.at)) * 100}%` }} aria-hidden="true">
-              {probeHz(probe.hz)} <i>{probe.db.toFixed(0)} dB</i>
+              {probeHz(probe.hz)} <i>{probeDb(probe.at).toFixed(0)} dB</i>
             </span>
           </>
         )}
-        {showEq && <EqOverlay zoneId={zoneId} />}
+        {/* Keyed: one room's bands must not be on the handles while the next room's are being read. */}
+        {showEq && <EqOverlay key={zoneId} zoneId={zoneId} />}
       </div>
 
       {/*

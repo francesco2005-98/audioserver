@@ -116,6 +116,10 @@ export class PcmRing {
     const deadline = Date.now() + timeoutMs;
     while (this.bytes < target && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 25));
+      if (!this.source) {
+        // Stopped while waiting: nothing will arrive any more, and nobody wants it.
+        return false;
+      }
     }
     return this.bytes > 0;
   }

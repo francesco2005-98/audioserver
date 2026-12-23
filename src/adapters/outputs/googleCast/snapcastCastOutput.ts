@@ -56,6 +56,12 @@ export class SnapcastCastOutput implements ZoneOutput {
   private connected = false;
   private sendPending = false;
   private lastPayload: Record<string, unknown> | null = null;
+  /** The newest payload asked for while another one was on its way. */
+  private queuedPayload: { session: PlaybackSession; metadataOnly: boolean } | null = null;
+  /** Bumped by play, stop and dispose; launching the receiver takes seconds. */
+  private transportEpoch = 0;
+  private connectPromise: Promise<void> | null = null;
+  private disposed = false;
 
   constructor(
     private readonly zoneId: number,
@@ -82,6 +88,7 @@ export class SnapcastCastOutput implements ZoneOutput {
 
   public async play(session: PlaybackSession): Promise<void> {
     this.lastSession = session;
+    const epoch = (this.transportEpoch += 1);
     const plan = this.recomputePlan();
     if (!plan.shouldPlay) {
       this.stopStream();
@@ -89,6 +96,9 @@ export class SnapcastCastOutput implements ZoneOutput {
     }
     await this.ensurePcmStream(session, plan);
     await this.ensureReady();
+    if (epoch !== this.transportEpoch) {
+      return;
+    }
     await this.pushPayload(session);
   }
 
@@ -103,11 +113,17 @@ export class SnapcastCastOutput implements ZoneOutput {
   }
 
   public async stop(_session: PlaybackSession | null): Promise<void> {
+    this.transportEpoch += 1;
+    // A regroup replays this session, and a stopped zone has none to replay.
+    this.lastSession = null;
     this.stopStream();
     this.disconnect();
   }
 
   public async dispose(): Promise<void> {
+    this.disposed = true;
+    this.transportEpoch += 1;
+    this.lastSession = null;
     this.stopStream();
     this.disconnect();
     this.ports.snapcastGroup.unregister(this.zoneId);
@@ -136,8 +152,15 @@ export class SnapcastCastOutput implements ZoneOutput {
 
   private async ensureReady(): Promise<void> {
     if (this.connected && this.namespaceController) return;
-    await this.connectCast();
-    await this.startApp();
+    // Shared by everyone waiting for it: a second play while the first was still dialling
+    // opened a connection of its own.
+    this.connectPromise ??= (async () => {
+      await this.connectCast();
+      await this.startApp();
+    })().finally(() => {
+      this.connectPromise = null;
+    });
+    await this.connectPromise;
   }
 
   private recomputePlan() {
@@ -157,7 +180,12 @@ export class SnapcastCastOutput implements ZoneOutput {
       this.ports.snapcastCore.setClientStream(this.baseClientId, this.effectiveStreamId);
     }
     if (!this.lastSession) return;
-    void this.play(this.lastSession);
+    this.play(this.lastSession).catch((err: unknown) => {
+      this.log.warn('Snapcast Cast regroup failed', {
+        zoneId: this.zoneId,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    });
   }
 
   private async ensurePcmStream(session: PlaybackSession | null, plan = this.recomputePlan()): Promise<void> {
@@ -220,27 +248,38 @@ export class SnapcastCastOutput implements ZoneOutput {
 
   private async connectCast(): Promise<void> {
     if (this.connected && this.castDevice) return;
+    const epoch = this.transportEpoch;
     const { connect } = await loadGoogleCastModule();
     const device = this.buildDeviceDescriptor();
     const castDevice = await connect(device);
+    if (this.disposed || (epoch !== this.transportEpoch && !this.lastSession)) {
+      // Stopped while dialling: disconnect() had no client to close yet.
+      castDevice.on('error', () => undefined);
+      await bestEffort(async () => castDevice.disconnect(), { fallback: undefined });
+      return;
+    }
     this.castDevice = castDevice;
     this.connected = true;
     this.log.info('Snapcast Cast connected', { host: this.config.host });
     castDevice.on('disconnected', (err?: Error) => {
+      // A client that was already replaced must not take the new one down with it.
+      if (this.castDevice !== castDevice) return;
       this.log.warn('Snapcast Cast disconnected', { host: this.config.host, message: err?.message });
       this.disconnect();
     });
     castDevice.on('error', (err: Error) => {
+      if (this.castDevice !== castDevice) return;
       this.log.warn('Snapcast Cast error', { host: this.config.host, message: err.message });
       this.disconnect();
     });
   }
 
   private async startApp(): Promise<void> {
-    if (!this.castDevice) return;
+    const castDevice = this.castDevice;
+    if (!castDevice) return;
     const namespace = DEFAULT_SNAPCAST_NAMESPACE;
     try {
-      await this.castDevice.launchApp(DEFAULT_SNAPCAST_APP_ID);
+      await castDevice.launchApp(DEFAULT_SNAPCAST_APP_ID);
       this.log.info('Snapcast Cast launched', {
         host: this.config.host,
         appId: DEFAULT_SNAPCAST_APP_ID,
@@ -257,7 +296,8 @@ export class SnapcastCastOutput implements ZoneOutput {
     }
     if (!this.namespaceController) {
       const factory = await createJsonNamespaceControllerFactory(namespace);
-      this.namespaceController = this.castDevice.addAppController(namespace, factory);
+      if (this.castDevice !== castDevice) return;
+      this.namespaceController = castDevice.addAppController(namespace, factory);
     }
   }
 
@@ -274,6 +314,9 @@ export class SnapcastCastOutput implements ZoneOutput {
     }
     this.castDevice = null;
     this.namespaceController = null;
+    // The next connection starts a fresh receiver, which has been told nothing yet.
+    this.lastPayload = null;
+    this.queuedPayload = null;
   }
 
   private stopStream(): void {
@@ -290,15 +333,24 @@ export class SnapcastCastOutput implements ZoneOutput {
 
   private async pushPayload(session: PlaybackSession, metadataOnly = false): Promise<void> {
     if (!this.namespaceController) return;
-    if (this.sendPending) return;
+    if (this.sendPending) {
+      // A setup tells the receiver which stream to play, so metadata does not displace one.
+      this.queuedPayload = {
+        session,
+        metadataOnly: metadataOnly && this.queuedPayload?.metadataOnly !== false,
+      };
+      return;
+    }
     this.sendPending = true;
+    const controller = this.namespaceController;
     try {
       const payload = this.buildPayload(session, metadataOnly);
       const signature = JSON.stringify(payload);
       if (this.lastPayload && JSON.stringify(this.lastPayload) === signature) {
         return;
       }
-      await this.namespaceController.sendMessage(payload);
+      await controller.sendMessage(payload);
+      if (this.namespaceController !== controller) return;
       this.lastPayload = payload;
       this.log.info('Snapcast Cast payload sent', {
         zoneId: this.zoneId,
@@ -313,6 +365,11 @@ export class SnapcastCastOutput implements ZoneOutput {
       });
     } finally {
       this.sendPending = false;
+      const queued = this.queuedPayload;
+      this.queuedPayload = null;
+      if (queued) {
+        void this.pushPayload(queued.session, queued.metadataOnly);
+      }
     }
   }
 

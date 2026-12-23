@@ -81,6 +81,9 @@ export class LoxoneRouter {
           command: formatCommand(command),
           message,
         });
+        // The command was ours. Trying the next route would run it a second time, or hand
+        // e.g. a failed `grouped/pause` to the alert route that matches any `grouped/…`.
+        return buildEmptyResponse(command);
       }
     }
 

@@ -29,10 +29,16 @@ export function streamChunkSource(stream: NodeJS.ReadableStream): PcmChunkSource
       data = (chunk: Buffer) => chunks.push(chunk);
       stream.on('data', data);
       stream.once('end', onEnd);
+      // A producer that is torn down never says 'end', and during the blend this is the only
+      // listener on the stream: an 'error' nobody handles would take the process down.
+      stream.once('close', onEnd);
+      stream.on('error', onEnd);
     },
     detach(): void {
       if (data) stream.off('data', data);
       stream.off('end', onEnd);
+      stream.off('close', onEnd);
+      stream.off('error', onEnd);
       data = undefined;
     },
     isEnded: () => ended,
@@ -85,6 +91,8 @@ export interface PcmBlendOptions {
   getOldEnded: () => boolean;
   /** Returns true when the new source has stopped producing chunks. */
   getNewEnded: () => boolean;
+  /** True once the session no longer wants the result; the blend then stops where it is. */
+  isAborted?: () => boolean;
   /** Called every 10 ms tick with the linearly cross-faded PCM. */
   onBlendedFrame: (blended: Buffer) => void;
   log: PcmBlendLogger;
@@ -148,6 +156,11 @@ export async function runPcmBlend(
 
   await new Promise<void>((resolve) => {
     const timer = setInterval(() => {
+      if (options.isAborted?.()) {
+        clearInterval(timer);
+        resolve();
+        return;
+      }
       const now = Date.now();
       if (oldChunks.length) {
         oldRem = Buffer.concat([oldRem, ...oldChunks.splice(0)]);
@@ -247,6 +260,7 @@ export interface BlendStreamsOptions {
   bytesPerSample?: number;
   /** Linear-ramp length in PCM frames. */
   totalFrames: number;
+  isAborted?: () => boolean;
   onBlendedFrame: (blended: Buffer) => void;
   log: PcmBlendLogger;
   logContext: Record<string, unknown>;
@@ -274,6 +288,7 @@ export async function blendPcmStreams(
       totalFrames: options.totalFrames,
       getOldEnded: () => oldSource.isEnded(),
       getNewEnded: () => newSource.isEnded(),
+      isAborted: options.isAborted,
       onBlendedFrame: options.onBlendedFrame,
       log: options.log,
       logContext: options.logContext,

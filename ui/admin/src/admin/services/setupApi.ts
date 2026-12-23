@@ -145,6 +145,16 @@ export async function removeAudioserverExtension(mac: string): Promise<void> {
   });
 }
 
+/** Accepts the Miniserver at this address for logins with Loxone users. */
+export async function confirmMiniserverLoginHost(host: string): Promise<void> {
+  await requestOk(`${API_BASE}/config/system`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ miniserver: { confirmLoginHost: host } }),
+    errorMessage: 'Failed to confirm the Miniserver address',
+  });
+}
+
 export async function updateManagedPlayers(managedPlayers: boolean): Promise<void> {
   await requestOk(`${API_BASE}/config/system`, {
     method: 'POST',
@@ -228,21 +238,3 @@ export async function updateServer(release?: string): Promise<ServerUpdateRespon
   });
 }
 
-type ComponentUpdateResponse = {
-  ok: boolean;
-  name: string;
-  requestedVersion: string | null;
-  installed: string | null;
-  declared: string | null;
-  updatedAt?: string;
-  error?: string;
-};
-
-export async function updateComponentPackage(name: string, version?: string): Promise<ComponentUpdateResponse> {
-  return requestJson(`${API_BASE}/components/update`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, version }),
-    errorMessage: 'Failed to update component',
-  });
-}

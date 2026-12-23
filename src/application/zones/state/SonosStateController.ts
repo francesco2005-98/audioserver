@@ -174,6 +174,12 @@ export class SonosStateController implements ZoneStateController {
 
     try {
       await client.connect();
+      if (this.connectionGeneration !== generation || this.client !== client || this.stopRequested) {
+        // Stopped or timed out while the handshake was still running. Nobody holds this client any
+        // more, so it has to be closed here or it stays connected for good.
+        await this.disconnectClient(client);
+        return;
+      }
       this.log.info('sonos state controller connected', {
         zoneId: this.zone.id,
         zoneName: this.zone.name,
@@ -259,24 +265,30 @@ export class SonosStateController implements ZoneStateController {
     this.startPromise = null;
 
     if (client) {
-      try {
-        await client.disconnect();
-      } catch (err) {
-        // The S2 client unsubscribes its groups before it closes the socket, and that throws
-        // when the socket is already gone, which is exactly when we reconnect. The socket was
-        // then never closed and its listen loop never told to stop, so the start promise below
-        // never settled and this teardown hung forever: the controller was wedged, the old
-        // client kept reconnecting on its own with nobody listening, and the zone kept its
-        // last state until the controllers were re-initialised (#413). Close it directly.
-        this.log.debug('sonos client disconnect failed; closing its transport directly', {
-          zoneId: this.zone.id,
-          message: err instanceof Error ? err.message : String(err),
-        });
-        await closeTransport(client);
-      }
+      await this.disconnectClient(client);
     }
     if (startPromise) {
       await settleWithin(startPromise, TEARDOWN_TIMEOUT_MS);
+    }
+  }
+
+  private async disconnectClient(client: AnySonosClient): Promise<void> {
+    try {
+      // Bounded, because the goodbye is a round trip: to a speaker that lost its power it is never
+      // answered, and the config push that is replacing this controller would wait with it.
+      await rejectAfter(client.disconnect(), TEARDOWN_TIMEOUT_MS);
+    } catch (err) {
+      // The S2 client unsubscribes its groups before it closes the socket, and that throws
+      // when the socket is already gone, which is exactly when we reconnect. The socket was
+      // then never closed and its listen loop never told to stop, so the start promise below
+      // never settled and this teardown hung forever: the controller was wedged, the old
+      // client kept reconnecting on its own with nobody listening, and the zone kept its
+      // last state until the controllers were re-initialised (#413). Close it directly.
+      this.log.debug('sonos client disconnect failed; closing its transport directly', {
+        zoneId: this.zone.id,
+        message: err instanceof Error ? err.message : String(err),
+      });
+      await settleWithin(closeTransport(client), TEARDOWN_TIMEOUT_MS);
     }
   }
 
@@ -717,6 +729,19 @@ async function closeTransport(client: AnySonosClient): Promise<void> {
     await api?.disconnect?.();
   } catch {
     // nothing left to close
+  }
+}
+
+/** The outcome of a promise, or a rejection when it takes longer than `ms`. */
+async function rejectAfter(promise: Promise<unknown>, ms: number): Promise<void> {
+  let timer: NodeJS.Timeout | null = null;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('timed out')), ms);
+  });
+  try {
+    await Promise.race([promise, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 

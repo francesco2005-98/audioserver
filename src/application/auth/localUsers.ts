@@ -27,7 +27,10 @@ export type PublicUser = {
 };
 
 function accounts(config: ConfigPort): UserAccount[] {
-  const users = config.getConfig().system?.users;
+  return usableAccounts(config.getConfig().system?.users);
+}
+
+function usableAccounts(users: UserAccount[] | undefined): UserAccount[] {
   if (!Array.isArray(users)) {
     return [];
   }
@@ -126,6 +129,8 @@ export type SaveUserInput = {
   label?: string;
   source?: 'local' | 'loxone';
   verifiedAt?: string;
+  /** Do nothing when an admin exists by the time the write happens. */
+  onlyIfNoAdmin?: boolean;
 };
 
 /**
@@ -134,8 +139,10 @@ export type SaveUserInput = {
  *
  * A stored password that is still plaintext (hand-edited config) is upgraded to
  * ciphertext on any write that touches the entry.
+ *
+ * Resolves to whether the account was written; only `onlyIfNoAdmin` can make that false.
  */
-export async function saveUser(config: ConfigPort, input: SaveUserInput): Promise<void> {
+export async function saveUser(config: ConfigPort, input: SaveUserInput): Promise<boolean> {
   const username = input.username.trim();
   const existing = findUser(config, username);
 
@@ -156,9 +163,14 @@ export async function saveUser(config: ConfigPort, input: SaveUserInput): Promis
   const source = input.source ?? existing?.source ?? 'local';
   const verifiedAt = input.verifiedAt ?? existing?.verifiedAt;
 
+  let saved = true;
   await config.updateConfig((cfg) => {
     if (!Array.isArray(cfg.system.users)) {
       cfg.system.users = [];
+    }
+    if (input.onlyIfNoAdmin && usableAccounts(cfg.system.users).some((user) => user.admin === true)) {
+      saved = false;
+      return;
     }
     const next: UserAccount = {
       username,
@@ -175,6 +187,7 @@ export async function saveUser(config: ConfigPort, input: SaveUserInput): Promis
       cfg.system.users[index] = next;
     }
   });
+  return saved;
 }
 
 export async function removeUser(config: ConfigPort, username: string): Promise<void> {

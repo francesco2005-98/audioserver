@@ -123,9 +123,15 @@ const live = new Map<string, Live>();
 let socket: dgram.Socket | null = null;
 let pulse: ReturnType<typeof setInterval> | null = null;
 
-function instanceName(name: string): string {
+export function instanceName(name: string): string {
   const cleaned = name.replace(/\./g, ' ').replace(/\s+/g, ' ').trim();
-  return (cleaned || 'Audioserver').slice(0, 63);
+  let label = cleaned || 'Audioserver';
+  // A DNS label is 63 bytes, not 63 characters: with an umlaut or the dash in "Audioserver — …" the
+  // length went over, and every record after it in the packet was read from the wrong place.
+  while (Buffer.byteLength(label) > 63) {
+    label = Array.from(label).slice(0, -1).join('');
+  }
+  return label.trimEnd();
 }
 
 function recordsFor(entry: Live, addresses: readonly string[]): DnsRecord[] {

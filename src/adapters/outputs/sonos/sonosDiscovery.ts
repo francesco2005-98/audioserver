@@ -18,6 +18,8 @@ interface SsdpResponse {
 
 const SSDP_ADDRESS = '239.255.255.250';
 const SSDP_PORT = 1900;
+/** How long one address gets to answer /status/zp. */
+const STATUS_TIMEOUT_MS = 1500;
 const SEARCH_TARGETS = [
   'urn:schemas-upnp-org:device:ZonePlayer:1',
   'urn:schemas-upnp-org:device:MediaRenderer:1',
@@ -338,7 +340,10 @@ async function resolveDeviceFromLocation(
       return null;
     }
     const description = readSonosDescription(xml);
-    const status = await fetchStatus(host, householdId);
+    const status = await fetchStatus(host);
+    if (isOtherHousehold(status, householdId)) {
+      return null;
+    }
     const roomName = description.roomName ?? status?.roomName;
     return {
       host,
@@ -355,24 +360,30 @@ async function resolveDeviceFromLocation(
   }
 }
 
+/**
+ * Whether a speaker says it belongs to another household than the one asked for. One that does
+ * not say stays in, as it cannot be told apart from a speaker whose status page is unreadable.
+ */
+function isOtherHousehold(
+  status: { householdId?: string } | null,
+  householdId: string | undefined,
+): boolean {
+  return Boolean(householdId && status?.householdId && householdId !== status.householdId);
+}
+
 async function fetchStatus(
   host: string,
-  householdId?: string,
 ): Promise<{ roomName?: string; householdId?: string } | null> {
   const url = `http://${sonosHttpHost(host)}:1400/status/zp`;
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 1500);
+  const timeout = setTimeout(() => controller.abort(), STATUS_TIMEOUT_MS);
   timeout.unref();
   try {
     const response = await fetch(url, { signal: controller.signal });
     if (!response.ok) {
       return null;
     }
-    const status = readSonosStatus(await response.text());
-    if (householdId && status.householdId && householdId !== status.householdId) {
-      return null;
-    }
-    return status;
+    return readSonosStatus(await response.text());
   } catch {
     return null;
   } finally {
@@ -388,16 +399,24 @@ async function scanNetworkForSonos(
   if (!hosts.length) {
     return [];
   }
-  const concurrency = 40;
+  // An address nobody answers on costs the whole probe timeout, and that is most of them. With
+  // the caller's window as the limit the scan ended after the first few dozen addresses, so a
+  // speaker further up the subnet was never asked. The window has to fit the number of rounds.
+  const concurrency = 128;
+  const budgetMs = Math.max(
+    timeoutMs,
+    Math.ceil(hosts.length / concurrency) * (STATUS_TIMEOUT_MS + 100),
+  );
+  let expired = false;
   const devices: SonosDiscoveredDevice[] = [];
   let index = 0;
   const worker = async (): Promise<void> => {
-    while (index < hosts.length) {
+    while (index < hosts.length && !expired) {
       const host = hosts[index]!;
       index += 1;
       try {
-        const status = await fetchStatus(host, householdId);
-        if (!status) {
+        const status = await fetchStatus(host);
+        if (!status || isOtherHousehold(status, householdId)) {
           continue;
         }
         devices.push({
@@ -413,7 +432,8 @@ async function scanNetworkForSonos(
     }
   };
   const workers = Array.from({ length: concurrency }, worker);
-  await Promise.race([Promise.all(workers), delay(timeoutMs)]);
+  await Promise.race([Promise.all(workers), delay(budgetMs)]);
+  expired = true;
   return devices;
 }
 
@@ -421,9 +441,22 @@ async function searchSsdp(timeoutMs: number): Promise<SsdpResponse[]> {
   const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
   const responses: SsdpResponse[] = [];
   const seen = new Set<string>();
+  // Kept for the socket's whole life: every send can fail (no route to the multicast group), and
+  // an error without a listener is an uncaught exception.
+  let bound = false;
   await new Promise<void>((resolve, reject) => {
-    socket.once('error', reject);
-    socket.bind(() => resolve());
+    socket.on('error', (error) => {
+      if (!bound) {
+        socket.close();
+        reject(error);
+        return;
+      }
+      log.debug('ssdp search socket error', { message: error.message });
+    });
+    socket.bind(() => {
+      bound = true;
+      resolve();
+    });
   });
   const requests = SEARCH_TARGETS.map((target) => buildSearchRequest(2, target));
   for (const request of requests) {

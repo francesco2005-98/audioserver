@@ -55,6 +55,11 @@ export function createPkcePair(
   const verifier = base64UrlEncode(crypto.randomBytes(32));
   const challenge = base64UrlEncode(crypto.createHash('sha256').update(verifier).digest());
   const entry: PkceEntry = { verifier, redirectUri, expiresAt: Date.now() + PKCE_TTL_MS };
+  for (const [key, pending] of pkceState) {
+    if (pending.expiresAt <= Date.now()) {
+      pkceState.delete(key);
+    }
+  }
   pkceState.set(stateKey, entry);
   const store = readStore();
   store[stateKey] = entry;

@@ -1,5 +1,6 @@
 import React, { JSX } from 'react';
 import { useTranslation } from 'react-i18next';
+import { activeApiHost } from '../config/apiConfig';
 import { fetchLoxonePairing, setLoxoneCapture, type LoxonePairingStatus } from '../services/setupApi';
 
 type Verdict = { tone: 'ok' | 'warn' | 'error'; text: string };
@@ -63,7 +64,7 @@ export default function LoxonePairingDiagnosis({ active }: { active: boolean }):
               ? { tone: 'warn', text: t('zones.loxone.diag.handshake', { command: lastStep }) }
               : {
                   tone: 'warn',
-                  text: t('zones.loxone.diag.noConnection', { ip: status.ip ?? window.location.hostname }),
+                  text: t('zones.loxone.diag.noConnection', { ip: status.ip ?? activeApiHost() }),
                 };
 
   const portsOk = status.running && !failedListener;

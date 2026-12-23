@@ -1,4 +1,5 @@
 import React from 'react';
+import i18n from '../i18n';
 import './SelectMenu.css';
 
 type SelectMenuOption<T extends string> = {
@@ -71,7 +72,7 @@ export default function SelectMenu<T extends string>({
         {current?.icon ? (
           <span className="select-menu__value-icon" aria-hidden="true">{current.icon}</span>
         ) : null}
-        <span className="select-menu__value">{current?.label ?? 'Select…'}</span>
+        <span className="select-menu__value">{current?.label ?? i18n.t('common.select')}</span>
         <span className="select-menu__chevron" aria-hidden="true">
           <svg viewBox="0 0 24 24" focusable="false">
             <path

@@ -2,6 +2,8 @@ import https from 'node:https';
 import type { ComponentLogger } from '@/shared/logging/logger';
 
 const MAX_AGE_MS = 5 * 60 * 1000;
+/** Without internet every poll of the zone states would wait out the timeout again. */
+const RETRY_AFTER_FAILURE_MS = 60 * 1000;
 const MIN_LOG_INTERVAL_MS = 30 * 60 * 1000;
 
 type Cache = { offsetMs: number | null; sampledAt: number };
@@ -16,12 +18,13 @@ type FailureLog = { message: string | null; loggedAt: number };
 export class ClockOffsetTracker {
   private cache: Cache = { offsetMs: null, sampledAt: 0 };
   private failureLog: FailureLog = { message: null, loggedAt: 0 };
+  private retryAt = 0;
 
   constructor(private readonly log: ComponentLogger) {}
 
   public async get(): Promise<number | null> {
     const now = Date.now();
-    if (now - this.cache.sampledAt < MAX_AGE_MS) {
+    if (now - this.cache.sampledAt < MAX_AGE_MS || now < this.retryAt) {
       return this.cache.offsetMs;
     }
     try {
@@ -32,6 +35,7 @@ export class ClockOffsetTracker {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.logFailure(message);
+      this.retryAt = Date.now() + RETRY_AFTER_FAILURE_MS;
       return this.cache.offsetMs;
     }
   }
@@ -97,6 +101,9 @@ export class ClockOffsetTracker {
             let body = '';
             res.on('data', (chunk) => {
               body += chunk;
+            });
+            res.on('error', () => {
+              tryProvider(index + 1, [...errors, `${provider.name}:network-error`]);
             });
             res.on('end', () => {
               if ((res.statusCode ?? 0) < 200 || (res.statusCode ?? 0) >= 300) {

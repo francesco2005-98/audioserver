@@ -1,6 +1,7 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
 import { fetchLogs, openLogsStream, updateLogLevel } from '../services/logsApi';
+import { copyText } from '../utils/clipboard';
 import './LogsView.css';
 
 type LogLevel = 'error' | 'warn' | 'info' | 'debug' | 'spam';
@@ -167,11 +168,11 @@ export default function LogsView(): JSX.Element {
       setBuffer({ content: nextContent, dropped: 0 });
     } catch (err) {
       if (signal?.aborted) return;
-      setError(err instanceof Error ? err.message : 'Failed to load logs.');
+      setError(err instanceof Error ? err.message : t('logs.empty.errorTitle'));
     } finally {
       if (!signal?.aborted) setLoading(false);
     }
-  }, []);
+  }, [t]);
 
   React.useEffect(() => {
     const controller = new AbortController();
@@ -294,7 +295,7 @@ export default function LogsView(): JSX.Element {
   const handleCopy = (): void => {
     const text = visibleLines.map((line) => line.raw).join('\n');
     if (!text) return;
-    void navigator.clipboard?.writeText(text).catch(() => undefined);
+    void copyText(text);
   };
 
   const handleDownload = (): void => {
@@ -397,7 +398,7 @@ export default function LogsView(): JSX.Element {
           ref={scrollRef}
           className="logs-console__scroll"
           onScroll={handleScroll}
-          aria-label="Log output"
+          aria-label={t('logs.title')}
         >
           <div className="logs-console__lines">
             {visibleLines.length === 0 ? (

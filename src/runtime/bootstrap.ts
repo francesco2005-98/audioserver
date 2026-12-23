@@ -281,7 +281,6 @@ export function createRuntime(): Runtime {
   const lineInRegistry = new LineInIngestRegistry();
   const mdnsService = new MdnsService();
   const audioserverCorePeers = new AudioserverCorePeerRegistry(mdnsService);
-  audioserverCorePeers.start();
   const sendspinConnector = new SendspinClientConnector(mdnsService);
   let sendspinServerAdvertiser: SendspinServerAdvertiser | null = null;
   let audioserverCoreMdnsService: AudioserverCoreMdnsService | null = null;
@@ -553,6 +552,9 @@ export function createRuntime(): Runtime {
     // Miniserver pairs.
     const loxoneEnabled = storedConfig.system?.audioserver?.loxoneEnabled === true;
 
+    // Here rather than where it is built, because every stop ends it, a soft restart's too.
+    audioserverCorePeers.start();
+
     log.info('bootstrapping audio server', {
       env: config.env.nodeEnv,
       loxoneEnabled,
@@ -701,6 +703,9 @@ export function createRuntime(): Runtime {
             streamFormat: resolveStreamFormat,
             volumeLimits: resolveVolumeLimits(state.id),
             powerState: resolvePowerState,
+            outputSync: (zoneId) => zoneManager.getOutputSyncStatus(zoneId),
+            group: (zoneId) => zoneManager.getGroupMembership(zoneId),
+            session: (zoneId) => zoneSessions.get(zoneId) ?? null,
           }),
         ),
       {

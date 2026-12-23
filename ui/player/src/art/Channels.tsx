@@ -189,6 +189,7 @@ function Master({
   const pct = `${max > 0 ? (value / max) * 100 : 0}%`;
 
   const begin = (): void => {
+    clearTimeout(settle.current);
     setActive(true);
     start.current = {
       mean,

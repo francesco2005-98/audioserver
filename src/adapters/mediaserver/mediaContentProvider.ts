@@ -47,6 +47,12 @@ export const AUDIO_DLNA_FEATURES =
   'DLNA.ORG_FLAGS=8D500000000000000000000000000000';
 export const AUDIO_PROTOCOL_INFO = `http-get:*:audio/mpeg:${AUDIO_DLNA_FEATURES}`;
 
+/** Largest page every streaming provider accepts; a bigger one is rejected as a whole. */
+const SERVICE_PAGE_SIZE = 50;
+
+/** Most rows one Browse answers with; controllers continue from NumberReturned. */
+const MAX_BROWSE_COUNT = 1000;
+
 /** How many described containers to remember for BrowseMetadata. */
 const CONTAINER_META_MAX = 2000;
 
@@ -131,7 +137,9 @@ export class MediaContentProvider implements ContentProvider {
     }
     if (ref.kind === 'root') {
       const objects = this.serviceDefs().map((def) => this.serviceContainer(def));
-      return { objects, total: objects.length };
+      const from = Math.max(0, startingIndex);
+      const to = requestedCount > 0 ? from + requestedCount : undefined;
+      return { objects: objects.slice(from, to), total: objects.length };
     }
     if (ref.kind === 'item') {
       return { objects: [], total: 0 };
@@ -242,7 +250,9 @@ export class MediaContentProvider implements ContentProvider {
 
     const limit = requestedCount > 0 ? requestedCount : 200;
     const offset = startingIndex > 0 ? startingIndex : 0;
-    const perService = Math.max(1, Math.min(limit, 50));
+    // Always the same depth, whatever page is asked for: the pages are cut from one merged
+    // list, and sizing the search to the first page left nothing for the second.
+    const perService = SERVICE_PAGE_SIZE;
 
     const settled = await Promise.allSettled(
       targets.map((def) => this.searchService(def, query, perService)),
@@ -292,7 +302,9 @@ export class MediaContentProvider implements ContentProvider {
     category: string,
     classFilter: 'item' | 'container' | null,
   ): DidlContainer | DidlItem | null {
-    const isTrack = category === 'track' || isTrackItem(item);
+    // Providers name their buckets in the plural.
+    const bucket = category.trim().toLowerCase().replace(/s$/, '');
+    const isTrack = bucket === 'track' || isTrackItem(item);
     if (isTrack) {
       if (classFilter === 'container') {
         return null;
@@ -304,7 +316,7 @@ export class MediaContentProvider implements ContentProvider {
     }
     // A search category ('album'/'artist') is a reliable hint for providers that
     // don't tag their hits.
-    const hint = category === 'album' || category === 'artist' ? category : undefined;
+    const hint = bucket === 'album' || bucket === 'artist' ? bucket : undefined;
     return this.folderContainer(item, serviceKey, parentId, hint);
   }
 
@@ -345,18 +357,34 @@ export class MediaContentProvider implements ContentProvider {
       return { objects: [], total: 0 };
     }
     // RequestedCount 0 means "all" in UPnP; cap to a sane page for heavy providers.
-    const limit = requestedCount > 0 ? requestedCount : 200;
+    const limit = requestedCount > 0 ? Math.min(requestedCount, MAX_BROWSE_COUNT) : 200;
     const offset = startingIndex > 0 ? startingIndex : 0;
 
+    // Read in pages every provider accepts: the streaming APIs reject a larger one, and a
+    // controller asking for "all" would be shown an empty container.
     let folder: ContentFolder | null = null;
-    try {
-      folder = await def.browse(folderId, offset, limit);
-    } catch (error) {
-      this.log.warn('browse failed', {
-        service: serviceKey,
-        folderId,
-        message: error instanceof Error ? error.message : String(error),
-      });
+    const items: ContentFolderItem[] = [];
+    while (items.length < limit) {
+      const pageSize = Math.min(SERVICE_PAGE_SIZE, limit - items.length);
+      let page: ContentFolder | null = null;
+      try {
+        page = await def.browse(folderId, offset + items.length, pageSize);
+      } catch (error) {
+        this.log.warn('browse failed', {
+          service: serviceKey,
+          folderId,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
+      if (!page) {
+        break;
+      }
+      folder = page;
+      const batch = (page.items ?? []).slice(0, pageSize);
+      items.push(...batch);
+      if (batch.length < pageSize || (page.totalitems > 0 && offset + items.length >= page.totalitems)) {
+        break;
+      }
     }
     if (!folder) {
       return { objects: [], total: 0 };
@@ -366,7 +394,7 @@ export class MediaContentProvider implements ContentProvider {
     // the same provider/bridge.
     const parentId = encodeContainerId(serviceKey, folderId);
     const objects: Array<DidlContainer | DidlItem> = [];
-    for (const item of folder.items ?? []) {
+    for (const item of items) {
       objects.push(this.renderItem(item, serviceKey, parentId));
     }
     const total =

@@ -7,7 +7,7 @@ import type { KeyObject } from 'node:crypto';
 import type { LoxoneHttpConfig } from '@/config/loxone';
 import { buildResponse } from '@/adapters/loxone/commands/responses';
 import type { CommandResult, HandlerFn } from '@/adapters/loxone/commands/types';
-import { decodeBase64Segment, safeJsonParse } from '@/adapters/loxone/commands/utils/payload';
+import { decodeBase64Segment, parseEncodedPayload, safeJsonParse } from '@/adapters/loxone/commands/utils/payload';
 import type { LoxoneConfigService } from '@/adapters/loxone/services/loxoneConfigService';
 import { createLogger } from '@/shared/logging/logger';
 import { loxonePairingMonitor } from '@/adapters/loxone/pairingMonitor';
@@ -134,7 +134,11 @@ export function createConfigHandlers(config: LoxoneHttpConfig, options: ConfigHa
     diagnosis: handler(async (command) => {
       try {
         const cfg = configPort.getConfig();
-        return buildResponse(command, 'diagnosis', cfg ?? {});
+        // This surface is reachable on the LAN gateway without authentication (it mirrors
+        // the Loxone command dialect for devices), so the raw config — which carries the
+        // user store and every service credential — must not go out verbatim. Several of
+        // those, streaming tokens among them, are stored in plain text.
+        return buildResponse(command, 'diagnosis', redactConfigSecrets(cfg ?? {}));
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         return buildResponse(command, 'diagnosis', {
@@ -214,8 +218,7 @@ export function createConfigHandlers(config: LoxoneHttpConfig, options: ConfigHa
         });
       }
 
-      const decoded = decodeBase64Segment(decodeURIComponent(encoded));
-      const parsed = safeJsonParse<{ players?: unknown[] }>(decoded);
+      const parsed = parseEncodedPayload<{ players?: unknown[] }>(command, 3);
 
       if (!parsed?.players) {
         return buildResponse(command, 'volumes', {
@@ -272,8 +275,7 @@ export function createConfigHandlers(config: LoxoneHttpConfig, options: ConfigHa
         });
       }
 
-      const decoded = decodeBase64Segment(decodeURIComponent(encoded));
-      const parsed = safeJsonParse<Record<string, unknown>>(decoded);
+      const parsed = parseEncodedPayload<Record<string, unknown>>(command, 3);
       const zoneId = parsed && typeof parsed.playerid === 'number' ? parsed.playerid : NaN;
 
       if (!parsed || !Number.isFinite(zoneId)) {
@@ -297,9 +299,7 @@ export function createConfigHandlers(config: LoxoneHttpConfig, options: ConfigHa
         });
       }
       try {
-        const decoded = decodeURIComponent(encoded);
-        const jsonStr = decodeBase64Segment(decoded);
-        const parsed = safeJsonParse<unknown>(jsonStr);
+        const parsed = parseEncodedPayload<unknown>(command, 3);
         if (!parsed) {
           throw new Error('player payload is not valid JSON');
         }
@@ -495,4 +495,74 @@ function extractPlayerNameUpdates(payload: unknown): Array<{ zoneId: number; nam
     deduped.set(update.zoneId, update.name);
   }
   return Array.from(deduped.entries()).map(([zoneId, name]) => ({ zoneId, name }));
+}
+
+/** The placeholder a redacted secret is replaced with, so the diagnosis still shows the
+ *  key existed without disclosing its value. */
+export const REDACTED_PLACEHOLDER = '[redacted]';
+
+/**
+ * Keys whose value is a credential, matched case-insensitively anywhere in the key name.
+ * Deliberately broad: a diagnosis never needs any of these, so over-redacting is the safe
+ * side of the trade-off.
+ */
+const SECRET_KEY_PATTERN =
+  /(pass|pwd|secret|token|refresh|credential|cookie|api_?key|private_?key|session|auth_?hash|bearer|authorization|email|^pin$)/i;
+
+/** Names that contain one of the above but say nothing secret. */
+const SECRET_KEY_EXCEPTIONS = /^(youtubePoTokenUrl|ytmusicPoTokenUrl|tidalTokenExpiresAt)$/i;
+
+/** The project is the owner's whole house, so only its checksum is worth diagnosing. */
+const OMITTED_KEYS = new Set(['rawAudioConfig']);
+
+/** Logins and query strings in addresses, which is where webhook and stream keys sit. */
+function redactUrl(text: string): string {
+  return text
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^/?#\s@]*@/gi, `$1${REDACTED_PLACEHOLDER}@`)
+    .replace(/([a-z][a-z0-9+.-]*:\/\/[^?#\s]*)\?[^#\s]*/gi, `$1?${REDACTED_PLACEHOLDER}`);
+}
+
+/**
+ * Deep-copy a value with every credential-shaped field replaced by {@link REDACTED_PLACEHOLDER}.
+ *
+ * Used for the unauthenticated `audio/cfg/diagnosis` response. Never mutates the input, so the
+ * live config is untouched.
+ */
+export function redactConfigSecrets<T>(value: T): T {
+  return redact(value, new Set()) as T;
+}
+
+function redact(value: unknown, ancestors: Set<object>): unknown {
+  if (typeof value === 'string') {
+    return redactUrl(value);
+  }
+  if (!value || typeof value !== 'object') {
+    return value;
+  }
+  // Only an ancestor is a cycle. The same object in two places is not, and handing back the
+  // original for either would send it out unredacted.
+  if (ancestors.has(value)) {
+    return null;
+  }
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((entry) => redact(entry, ancestors));
+    }
+    const result: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      if (OMITTED_KEYS.has(key)) {
+        result[key] = { crc32: (entry as { crc32?: unknown } | null)?.crc32 ?? null };
+      } else if (SECRET_KEY_PATTERN.test(key) && !SECRET_KEY_EXCEPTIONS.test(key) && typeof entry !== 'boolean') {
+        // Keep empty/absent values legible rather than claiming a secret where there is none.
+        result[key] =
+          entry === undefined || entry === null || entry === '' ? entry : REDACTED_PLACEHOLDER;
+      } else {
+        result[key] = redact(entry, ancestors);
+      }
+    }
+    return result;
+  } finally {
+    ancestors.delete(value);
+  }
 }

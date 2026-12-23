@@ -36,6 +36,7 @@ import {
   SpotifyServiceManagerProvider,
 } from '@/adapters/content/providers/spotifyServiceManager';
 import { ContentCacheManager } from '@/adapters/content/utils/contentCacheManager';
+import { setBounded } from '@/adapters/content/utils/setBounded';
 import type { StorageConfig } from '@/adapters/content/storage/storageManager';
 import {
   addStorage,
@@ -80,6 +81,16 @@ const AVAILABLE_SERVICES = [
  * keyed by path only.
  */
 const NATIVE_PATH = /^[a-z][a-z0-9]*:[^:]+:/i;
+
+/** Entries kept per lookup cache; enough for a long queue, and an end for a long uptime. */
+const LOOKUP_CACHE_MAX = 2000;
+const SEARCH_CACHE_MAX = 200;
+
+/** What a container id names; an id that does not say is an album. */
+function containerKindOf(id: string): 'album' | 'artist' | 'playlist' {
+  const kind = /(?:^|:)(?:library-)?(album|artist|playlist):/i.exec(id)?.[1]?.toLowerCase();
+  return kind === 'artist' || kind === 'playlist' ? kind : 'album';
+}
 
 function emptyFolder(id: string, name: string, start: number, service: string): ContentFolder {
   return { id, name, items: [], totalitems: 0, start, service };
@@ -156,6 +167,7 @@ export class ContentManager {
     customRadioStore: CustomRadioStore,
   ) {
     this.library = new LocalLibraryProvider(notifier, configPort);
+    this.library.onIndexChanged = () => this.cache.clearAll();
     this.configPort = configPort;
     this.spotifyManagerProvider = spotifyManagerProvider;
     this.customRadioStore = customRadioStore;
@@ -286,7 +298,7 @@ export class ContentManager {
     const cached = this.cache.get(cacheKey);
     if (cached) {
       this.harvestFolderMetadata(cached);
-      void this.cache.refresh(cacheKey, fetcher);
+      this.cache.refreshInBackground(cacheKey, fetcher);
       return Promise.resolve(cached);
     }
     return this.cache.refresh(cacheKey, fetcher);
@@ -412,8 +424,15 @@ export class ContentManager {
   }
 
   public async addItemsToLocalPlaylist(playlistId: number, rawId: string): Promise<number> {
-    this.cache.clearAll();
-    return this.library.addItemsToPlaylist(playlistId, rawId);
+    return this.clearCacheAfter(this.library.addItemsToPlaylist(playlistId, rawId));
+  }
+
+  /**
+   * Drop the cached folder pages once a change that takes time is done, however it ended.
+   * Clearing them beforehand only lets a browse during the change put the old page back.
+   */
+  private clearCacheAfter<T>(change: Promise<T>): Promise<T> {
+    return change.finally(() => this.cache.clearAll());
   }
 
   public removeLocalPlaylistItem(playlistId: number, position: number): boolean {
@@ -461,7 +480,9 @@ export class ContentManager {
     if (cached) {
       this.log.debug('content cache hit', { service, user, folderId, offset, limit });
       this.harvestFolderMetadata(cached);
-      void this.cache.refresh(cacheKey, () => this.fetchServiceFolder(service, user, folderId, offset, effectiveLimit));
+      this.cache.refreshInBackground(cacheKey, () =>
+        this.fetchServiceFolder(service, user, folderId, offset, effectiveLimit),
+      );
       return cached;
     }
     this.log.debug('content cache miss', { service, user, folderId, offset, limit });
@@ -640,11 +661,6 @@ export class ContentManager {
   }
 
   /**
-   * Indexes one changed path instead of rebuilding the whole library. Used when a
-   * single file is added or removed (upload, WebDAV write) — see
-   * {@link LocalLibraryProvider.queuePathSync}.
-   */
-  /**
    * Folder a loose upload belongs in based on its tags ('Artist/Album'), or ''
    * when the tags don't say. See {@link LocalLibraryProvider.resolveTagBasedSubdir}.
    */
@@ -652,8 +668,12 @@ export class ContentManager {
     return this.library.resolveTagBasedSubdir(relPath);
   }
 
+  /**
+   * Indexes one changed path instead of rebuilding the whole library. Used when a
+   * single file is added or removed (upload, WebDAV write) — see
+   * {@link LocalLibraryProvider.queuePathSync}.
+   */
   public syncLibraryPath(relPath: string): void {
-    this.cache.clearAll();
     this.library.queuePathSync(relPath);
   }
 
@@ -678,18 +698,15 @@ export class ContentManager {
   }
 
   public deleteLibraryTrackByAudiopath(audiopath: string): Promise<LibraryDeleteResult> {
-    this.cache.clearAll();
-    return this.library.deleteTrackByAudiopath(audiopath);
+    return this.clearCacheAfter(this.library.deleteTrackByAudiopath(audiopath));
   }
 
   public deleteLibraryAlbumByFolderId(albumId: string): Promise<LibraryDeleteResult> {
-    this.cache.clearAll();
-    return this.library.deleteAlbumByFolderId(albumId);
+    return this.clearCacheAfter(this.library.deleteAlbumByFolderId(albumId));
   }
 
   public deleteLibraryArtistByFolderId(artistId: string): Promise<LibraryDeleteResult> {
-    this.cache.clearAll();
-    return this.library.deleteArtistByFolderId(artistId);
+    return this.clearCacheAfter(this.library.deleteArtistByFolderId(artistId));
   }
 
   public getGlobalSearchDescription(): Record<string, string[]> {
@@ -761,15 +778,25 @@ export class ContentManager {
       return inflight;
     }
 
-    const promise = this.globalSearchUncached(safeSource, safeQuery)
+    const promise: ReturnType<ContentManager['globalSearch']> = this.globalSearchUncached(safeSource, safeQuery)
       .then((value) => {
         const hasResults = Object.keys(value.result ?? {}).length > 0;
         const ttl = hasResults ? this.globalSearchTtlMs : this.globalSearchNegativeTtlMs;
-        this.globalSearchCache.set(cacheKey, { expiresAt: Date.now() + ttl, value });
+        // Not after a config reload: the answer came from accounts that may be gone.
+        if (this.globalSearchInflight.get(cacheKey) === promise) {
+          setBounded(
+            this.globalSearchCache,
+            cacheKey,
+            { expiresAt: Date.now() + ttl, value },
+            SEARCH_CACHE_MAX,
+          );
+        }
         return value;
       })
       .finally(() => {
-        this.globalSearchInflight.delete(cacheKey);
+        if (this.globalSearchInflight.get(cacheKey) === promise) {
+          this.globalSearchInflight.delete(cacheKey);
+        }
       });
 
     this.globalSearchInflight.set(cacheKey, promise);
@@ -866,7 +893,7 @@ export class ContentManager {
           name,
           // Loxone FileType for a browsable container; `kind` carries the real meaning.
           type: 7,
-          kind: 'album',
+          kind: containerKindOf(id),
           artist: meta?.artist || undefined,
           coverurl: meta?.coverurl || undefined,
         };
@@ -911,7 +938,7 @@ export class ContentManager {
       }
       const harvestedAfterNegative = this.lookupHarvestedMetadata(raw);
       if (harvestedAfterNegative) {
-        this.metadataCache.set(cacheKey, { value: harvestedAfterNegative, expiresAt: Date.now() + this.metadataTtlMs });
+        this.rememberMetadata(cacheKey, harvestedAfterNegative);
         return harvestedAfterNegative;
       }
       return null;
@@ -925,7 +952,7 @@ export class ContentManager {
     // calls short-circuit on the metadataCache fast path above.
     const harvested = this.lookupHarvestedMetadata(raw);
     if (harvested) {
-      this.metadataCache.set(cacheKey, { value: harvested, expiresAt: Date.now() + this.metadataTtlMs });
+      this.rememberMetadata(cacheKey, harvested);
       return harvested;
     }
 
@@ -934,15 +961,17 @@ export class ContentManager {
       return inflight;
     }
 
-    const promise = this.resolveMetadataUncached(raw)
+    const promise: Promise<ContentItemMetadata | null> = this.resolveMetadataUncached(raw)
       .catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);
         this.log.debug('resolve metadata failed', { audiopath: raw, message: msg });
         return null;
       })
       .then((value) => {
-        const ttl = value ? this.metadataTtlMs : this.metadataNegativeTtlMs;
-        this.metadataCache.set(cacheKey, { value, expiresAt: Date.now() + ttl });
+        // Not after a config reload: the answer came from accounts that may be gone.
+        if (this.metadataInflight.get(cacheKey) === promise) {
+          this.rememberMetadata(cacheKey, value);
+        }
         return value;
       })
       .finally(() => {
@@ -953,6 +982,11 @@ export class ContentManager {
 
     this.metadataInflight.set(cacheKey, promise);
     return promise;
+  }
+
+  private rememberMetadata(cacheKey: string, value: ContentItemMetadata | null): void {
+    const ttl = value ? this.metadataTtlMs : this.metadataNegativeTtlMs;
+    setBounded(this.metadataCache, cacheKey, { value, expiresAt: Date.now() + ttl }, LOOKUP_CACHE_MAX);
   }
 
   private async resolveMetadataUncached(audiopath: string): Promise<ContentItemMetadata | null> {

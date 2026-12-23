@@ -69,7 +69,17 @@ export function ServerProvider({
    * unavailable so the first render has something to show, and swaps once the answer is in.
    */
   const [content, setContent] = useState<ContentSource>(() => new UnavailableContentSource());
+  const [status, setStatus] = useState<EventStreamStatus>('connecting');
+  /*
+   * Asked again whenever the stream comes up while there is no source yet: a server that was still
+   * starting when the page loaded has only not answered *so far*. Once it has answered, a later
+   * drop takes nothing away.
+   */
+  const available = content.available;
   useEffect(() => {
+    if (available) {
+      return undefined;
+    }
     let current = true;
     api
       .getServices()
@@ -86,14 +96,13 @@ export function ServerProvider({
     return () => {
       current = false;
     };
-  }, [api]);
+  }, [api, status, available]);
 
   const storeRef = useRef<ZoneStore>();
   storeRef.current ??= new ZoneStore();
   const store = storeRef.current;
 
   const [zones, setZones] = useState<ApiZoneState[]>(store.snapshot);
-  const [status, setStatus] = useState<EventStreamStatus>('connecting');
   /** Flipped by the opening snapshot and never cleared: a reconnect re-sends it, it is never unlearned. */
   const [synced, setSynced] = useState(false);
 

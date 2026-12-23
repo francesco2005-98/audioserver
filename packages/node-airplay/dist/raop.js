@@ -74,6 +74,9 @@ export async function connectRaop(options) {
         'Active-Remote': String(randomBytes(4).readUInt32BE(0)),
     };
     const sessionUrl = `rtsp://${rtsp.localAddress()}/${sessionId}`;
+    let timing = null;
+    let control = null;
+    let audio = null;
     try {
         await rtsp.request('OPTIONS', { uri: '*', headers: common });
         if (options.et?.includes('4')) {
@@ -101,10 +104,10 @@ export async function connectRaop(options) {
         }
         // Our timing port has to exist before SETUP: Apple receivers expect to be
         // able to poll it as soon as the transport is agreed.
-        const timing = new NtpTimingResponder();
+        timing = new NtpTimingResponder();
         const timingPort = await timing.start();
-        const control = createSocket({ type: 'udp4', reuseAddr: true });
-        const audio = createSocket({ type: 'udp4', reuseAddr: true });
+        control = createSocket({ type: 'udp4', reuseAddr: true });
+        audio = createSocket({ type: 'udp4', reuseAddr: true });
         await Promise.all([bindEphemeral(control), bindEphemeral(audio)]);
         const setup = await rtsp.request('SETUP', {
             uri: sessionUrl,
@@ -141,6 +144,9 @@ export async function connectRaop(options) {
     }
     catch (err) {
         rtsp.close();
+        timing?.stop();
+        control?.close();
+        audio?.close();
         throw err;
     }
 }

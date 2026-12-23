@@ -17,6 +17,7 @@ class SonosClient {
     subscribers = [];
     logger;
     bootstrapPromise = null;
+    disconnectRequested = false;
     connectedPlayerIds = new Set();
     constructor(playerIp, options = {}) {
         this.playerIp = playerIp;
@@ -57,6 +58,7 @@ class SonosClient {
         }
     }
     async connect(options) {
+        this.disconnectRequested = false;
         let discovery;
         try {
             discovery = await (0, utils_1.getDiscoveryInfo)(this.playerIp, options);
@@ -67,6 +69,9 @@ class SonosClient {
                 message: err instanceof Error ? err.message : String(err),
             });
             throw err;
+        }
+        if (this.disconnectRequested) {
+            throw new errors_1.ConnectionClosed('Disconnected while connecting');
         }
         this.logger.debug?.('Sonos discovery info', {
             playerIp: this.playerIp,
@@ -89,10 +94,12 @@ class SonosClient {
         await this.api.connect();
     }
     async disconnect() {
+        this.disconnectRequested = true;
         for (const group of this.groupMap.values()) {
             group.cleanup();
         }
-        await this.api.disconnect();
+        // Not there yet when discovery is still running or has failed.
+        await this.api?.disconnect();
     }
     async start() {
         await this.bootstrap();

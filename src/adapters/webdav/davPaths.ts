@@ -16,7 +16,7 @@ export const DAV_ROOT = '/dav';
 /**
  * Decodes a request URL into a path relative to the share root.
  *
- * Returns null when the path escapes the root (`..`), which the caller must
+ * Returns null when the path escapes the root (`..`) or was never under it, which the caller must
  * answer with 403 rather than silently redirecting somewhere safe.
  */
 export function davRelativePath(pathname: string): string | null {
@@ -27,8 +27,13 @@ export function davRelativePath(pathname: string): string | null {
     return null;
   }
 
-  const withoutRoot = decoded.startsWith(DAV_ROOT) ? decoded.slice(DAV_ROOT.length) : decoded;
-  const parts = withoutRoot
+  // Only the mount itself, never a path that merely starts with the same letters: a
+  // `Destination: /davies/x` or `/other/x` names nothing inside this share.
+  if (decoded !== DAV_ROOT && !decoded.startsWith(`${DAV_ROOT}/`)) {
+    return null;
+  }
+  const parts = decoded
+    .slice(DAV_ROOT.length)
     .replace(/\\/g, '/')
     .split('/')
     .filter((part) => part.length > 0 && part !== '.');

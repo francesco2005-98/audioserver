@@ -48,6 +48,8 @@ export class SnapcastOutput implements ZoneOutput {
 
   private readonly log = createLogger('Output', 'Snapcast');
   private currentStream: NodeJS.ReadableStream | null = null;
+  /** Bumped by every start and stop; a start that waits for audio checks it is still wanted. */
+  private streamToken = 0;
   private activeOutputSettings = audioOutputSettings;
   private readonly baseStreamId: string;
   private readonly baseClientIds: string[];
@@ -158,6 +160,7 @@ export class SnapcastOutput implements ZoneOutput {
 
   private async startStream(session: PlaybackSession | null): Promise<void> {
     this.stopStream();
+    const token = this.streamToken;
     const plan = this.ports.snapcastGroup.buildPlan(
       this.zoneId,
       this.baseStreamId,
@@ -185,6 +188,11 @@ export class SnapcastOutput implements ZoneOutput {
     // bytes exist, snapclient can briefly see "old" chunks and drop them. Waiting here keeps the initial
     // timeline aligned without delaying the main playback pipeline.
     const ready = await this.ports.engine.waitForFirstChunk(zoneSessionKey(this.zoneId), 'pcm', 1500);
+    if (token !== this.streamToken) {
+      // Stopped, or started again, while waiting: this subscriber is nobody's any more.
+      (pcmStream as { destroy?: () => void }).destroy?.();
+      return;
+    }
     if (!ready) {
       this.log.debug('Snapcast stream started without first chunk', { zoneId: this.zoneId });
     }
@@ -220,6 +228,7 @@ export class SnapcastOutput implements ZoneOutput {
   }
 
   private stopStream(): void {
+    this.streamToken += 1;
     this.ports.snapcastCore.clearStream(this.zoneId);
     if (this.currentStream) {
       const destroyable = this.currentStream as { destroy?: () => void };
@@ -242,7 +251,11 @@ export class SnapcastOutput implements ZoneOutput {
     for (const clientId of this.baseClientIds) {
       this.ports.snapcastCore.setClientStream(clientId, this.effectiveStreamId);
     }
-    this.applyConfiguredLatency(this.effectiveClientIds);
+    // Only this zone's own clients: the effective list spans the whole group, and every room
+    // has its own delay to correct.
+    this.applyConfiguredLatency(
+      this.baseClientIds.length > 0 ? this.baseClientIds : this.effectiveClientIds,
+    );
     if (!this.currentStream) {
       return;
     }

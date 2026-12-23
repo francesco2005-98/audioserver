@@ -26,16 +26,15 @@ const loaders = {
 
 export type TabConfig = {
   key: string;
-  label: string;
   component: ComponentType | LazyExoticComponent<ComponentType>;
 };
 
 export const ADMIN_TABS: readonly TabConfig[] = [
-  { key: 'setup', label: 'Setup', component: lazy(loaders.setup) },
-  { key: 'content', label: 'Content', component: lazy(loaders.content) },
-  { key: 'access', label: 'Access', component: lazy(loaders.access) },
-  { key: 'zones', label: 'Zones', component: lazy(loaders.zones) },
-  { key: 'logs', label: 'Logs', component: lazy(loaders.logs) },
+  { key: 'setup', component: lazy(loaders.setup) },
+  { key: 'content', component: lazy(loaders.content) },
+  { key: 'access', component: lazy(loaders.access) },
+  { key: 'zones', component: lazy(loaders.zones) },
+  { key: 'logs', component: lazy(loaders.logs) },
 ];
 
 /**

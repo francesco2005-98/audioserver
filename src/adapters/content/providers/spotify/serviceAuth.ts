@@ -14,6 +14,8 @@ import { resolveCoverHost } from '@/shared/utils/net';
 
 const log = createLogger('Content', 'SpotifyAuth');
 
+const AUTH_HTTP_TIMEOUT_MS = 15_000;
+
 interface BuildLinkParams {
   /** Origin the admin UI was opened on, including port (`http://host:7090`). */
   callbackOrigin: string;
@@ -278,6 +280,7 @@ async function exchangeCodeForToken(params: {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body,
+    signal: AbortSignal.timeout(AUTH_HTTP_TIMEOUT_MS),
   });
 
   if (!resp.ok) {
@@ -330,6 +333,7 @@ export async function loadSpotifyProfile(
         Accept: 'application/json',
         'User-Agent': 'audioserver/1.0.0',
       },
+      signal: AbortSignal.timeout(AUTH_HTTP_TIMEOUT_MS),
     });
     const detail = await safeReadText(resp, '', {
       onError: 'debug',

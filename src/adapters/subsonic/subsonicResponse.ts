@@ -92,7 +92,7 @@ export function resolveFormat(params: URLSearchParams): SubsonicRequestFormat {
  * would make the whole response unparseable for the client.
  */
 // eslint-disable-next-line no-control-regex
-const ILLEGAL_XML_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g;
+const ILLEGAL_XML_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g;
 
 function xmlEscapeAttr(value: string): string {
   return value

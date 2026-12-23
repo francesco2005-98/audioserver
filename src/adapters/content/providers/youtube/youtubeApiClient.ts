@@ -17,6 +17,9 @@ export type YoutubePlaylistEntry = {
 };
 
 const YT_API_BASE = 'https://www.googleapis.com/youtube/v3';
+/** The API rejects a larger page outright. */
+const MAX_RESULTS = 50;
+const REQUEST_TIMEOUT_MS = 10_000;
 
 export class YoutubeApiClient {
   private readonly apiKey: string;
@@ -30,7 +33,7 @@ export class YoutubeApiClient {
     url.searchParams.set('part', 'snippet');
     url.searchParams.set('type', 'video');
     url.searchParams.set('q', query);
-    url.searchParams.set('maxResults', String(maxResults));
+    url.searchParams.set('maxResults', String(Math.min(MAX_RESULTS, maxResults)));
     const data = await this.apiFetch(url);
     return (data?.items ?? [])
       .map((item: any) => ({
@@ -42,13 +45,36 @@ export class YoutubeApiClient {
       .filter((v: YoutubeVideoEntry) => v.videoId && v.title);
   }
 
-  public async getPlaylistItems(playlistId: string, maxResults = 50): Promise<YoutubeVideoEntry[]> {
+  /**
+   * The first `count` playable entries of a playlist, and whether that is all of them.
+   *
+   * The API hands out 50 at a time behind a page token, with no way to start in the middle.
+   */
+  public async getPlaylistItems(
+    playlistId: string,
+    count = MAX_RESULTS,
+  ): Promise<{ entries: YoutubeVideoEntry[]; complete: boolean }> {
+    const entries: YoutubeVideoEntry[] = [];
+    let pageToken = '';
+    do {
+      const page = await this.getPlaylistPage(playlistId, pageToken);
+      entries.push(...page.entries);
+      pageToken = page.nextPageToken;
+    } while (pageToken && entries.length < count);
+    return { entries, complete: !pageToken };
+  }
+
+  private async getPlaylistPage(
+    playlistId: string,
+    pageToken: string,
+  ): Promise<{ entries: YoutubeVideoEntry[]; nextPageToken: string }> {
     const url = new URL(`${YT_API_BASE}/playlistItems`);
     url.searchParams.set('part', 'snippet');
     url.searchParams.set('playlistId', playlistId);
-    url.searchParams.set('maxResults', String(maxResults));
+    url.searchParams.set('maxResults', String(MAX_RESULTS));
+    if (pageToken) url.searchParams.set('pageToken', pageToken);
     const data = await this.apiFetch(url);
-    return (data?.items ?? [])
+    const entries = (data?.items ?? [])
       .map((item: any) => ({
         videoId: String(item?.snippet?.resourceId?.videoId ?? ''),
         title: String(item?.snippet?.title ?? ''),
@@ -58,6 +84,7 @@ export class YoutubeApiClient {
       .filter(
         (v: YoutubeVideoEntry) => v.videoId && v.title && v.title !== 'Deleted video' && v.title !== 'Private video',
       );
+    return { entries, nextPageToken: String(data?.nextPageToken ?? '') };
   }
 
   public async getTrendingMusic(maxResults = 20): Promise<YoutubeVideoEntry[]> {
@@ -65,7 +92,7 @@ export class YoutubeApiClient {
     url.searchParams.set('part', 'snippet');
     url.searchParams.set('chart', 'mostPopular');
     url.searchParams.set('videoCategoryId', '10');
-    url.searchParams.set('maxResults', String(maxResults));
+    url.searchParams.set('maxResults', String(Math.min(MAX_RESULTS, maxResults)));
     const data = await this.apiFetch(url);
     return (data?.items ?? [])
       .map((item: any) => ({
@@ -80,12 +107,12 @@ export class YoutubeApiClient {
   private async apiFetch(url: URL): Promise<any> {
     url.searchParams.set('key', this.apiKey);
     try {
-      const resp = await fetch(url.toString());
+      const resp = await fetch(url.toString(), { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
       if (!resp.ok) {
         const text = await resp.text().catch(() => '');
         throw new Error(`YouTube API request failed (${resp.status}): ${text.slice(0, 200)}`);
       }
-      return resp.json();
+      return await resp.json();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       log.warn('youtube api request failed', { message: msg });

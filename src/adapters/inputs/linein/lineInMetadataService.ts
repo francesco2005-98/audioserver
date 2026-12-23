@@ -108,6 +108,9 @@ export class LineInMetadataService {
   public stop(): void {
     this.stopListeners.forEach((stop) => stop());
     this.stopListeners = [];
+    for (const capture of [...this.activeCaptures.values()]) {
+      capture.stop();
+    }
     this.activeCaptures.clear();
     this.lastLookup.clear();
     for (const timer of this.pollTimers.values()) {
@@ -609,6 +612,10 @@ export class LineInMetadataService {
   }
 
   private scheduleNextCheck(inputId: string): void {
+    if (!this.stopListeners.length) {
+      // Stopped while a capture or a lookup was still on its way back.
+      return;
+    }
     if (this.pollTimers.has(inputId)) {
       return;
     }

@@ -10,12 +10,16 @@ export function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max);
 }
 
+/** The highest volume the zone may be set to. */
+export function getZoneMaxVolume(zone: ZoneConfig): number {
+  return typeof zone.volumes?.maxVolume === 'number' && zone.volumes.maxVolume > 0
+    ? zone.volumes.maxVolume
+    : 100;
+}
+
 export function clampVolumeForZone(zone: ZoneConfig, value: number): number {
   const raw = Number.isFinite(value) ? Number(value) : 0;
-  const maxVol =
-    typeof zone.volumes?.maxVolume === 'number' && zone.volumes.maxVolume > 0
-      ? zone.volumes.maxVolume
-      : 100;
+  const maxVol = getZoneMaxVolume(zone);
   const step = typeof zone.volumes?.volstep === 'number' && zone.volumes.volstep > 0
     ? zone.volumes.volstep
     : null;

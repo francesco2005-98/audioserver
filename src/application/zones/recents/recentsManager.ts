@@ -162,11 +162,12 @@ export class RecentsManager {
     const next = bestEffort(() => previous, { fallback: undefined }).then(async () => {
       await this.performRecord(zoneId, item);
     });
-    this.recordLocks.set(zoneId, next.finally(() => {
-      if (this.recordLocks.get(zoneId) === next) {
+    const settled = bestEffort(() => next, { fallback: undefined }).then(() => {
+      if (this.recordLocks.get(zoneId) === settled) {
         this.recordLocks.delete(zoneId);
       }
-    }));
+    });
+    this.recordLocks.set(zoneId, settled);
     return next;
   }
 
@@ -258,7 +259,8 @@ export class RecentsManager {
     const preferredAudiopath = existing?.audiopath ?? audiopath;
     const entry = {
       audiopath: preferredAudiopath,
-      coverurl: item.coverurl ?? meta?.coverurl ?? '',
+      // Queue rows carry an empty string, not nothing, for what the provider did not say.
+      coverurl: item.coverurl || meta?.coverurl || '',
       owner: ownerBase,
       owner_id: ownerBase,
       service: service.service,
@@ -267,8 +269,8 @@ export class RecentsManager {
         ? safeTitle
         : '',
       type: service.type,
-      album: item.album ?? meta?.album ?? '',
-      artist: item.artist ?? meta?.artist ?? '',
+      album: item.album || meta?.album || '',
+      artist: item.artist || meta?.artist || '',
     };
 
     // Merge with existing entry to avoid wiping metadata when replaying an old recent.

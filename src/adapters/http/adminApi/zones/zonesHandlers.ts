@@ -113,14 +113,14 @@ async function handleZoneOutputLatency(
   deps: ZonesHandlerDeps,
 ): Promise<void> {
   const body = (await deps.readJsonBody(req, res)) as { latencyMs?: unknown; clientId?: unknown } | null;
-  if (!body) return;
-  const clamped = parseOutputDelayMs(body.latencyMs);
+  if (res.writableEnded) return;
+  const clamped = parseOutputDelayMs(body?.latencyMs);
   if (clamped === null) {
     deps.sendJson(res, 400, { error: 'invalid-latency' });
     return;
   }
   // A clientId targets a specific Sendspin satellite's delay; otherwise the primary output.
-  const clientId = typeof body.clientId === 'string' && body.clientId.trim() ? body.clientId.trim() : null;
+  const clientId = typeof body?.clientId === 'string' && body.clientId.trim() ? body.clientId.trim() : null;
 
   // Persisted and applied by the shared setter, which the public API calls too — the config
   // mirroring is the part that must not exist twice. No replaceZones: the delay is a live tweak.

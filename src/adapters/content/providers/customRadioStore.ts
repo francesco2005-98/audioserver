@@ -29,7 +29,7 @@ export interface CustomRadioEntry {
 export class CustomRadioStore {
   private readonly filePath = resolveDataDir('customradio', 'stations.json');
   private entries: CustomRadioEntry[] = [];
-  private loaded = false;
+  private loading: Promise<void> | null = null;
 
   public async list(): Promise<CustomRadioEntry[]> {
     await this.ensureLoaded();
@@ -73,17 +73,25 @@ export class CustomRadioStore {
     return false;
   }
 
-  private async ensureLoaded(): Promise<void> {
-    if (this.loaded) {
-      return;
-    }
+  /**
+   * One load, shared by everyone who asks while it runs. Two of them side by side let the
+   * later one replace the list after the earlier caller had already added to it.
+   */
+  private ensureLoaded(): Promise<void> {
+    this.loading ??= this.load().catch((error: unknown) => {
+      this.loading = null;
+      throw error;
+    });
+    return this.loading;
+  }
+
+  private async load(): Promise<void> {
     await ensureDir(resolveDataDir('customradio'));
     this.entries = await readOrDefaultJson<CustomRadioEntry[]>(
       this.filePath,
       [],
       true,
     );
-    this.loaded = true;
   }
 
   private async persist(): Promise<void> {

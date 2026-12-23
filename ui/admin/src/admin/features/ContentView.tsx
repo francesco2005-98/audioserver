@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { useTranslation, Trans } from 'react-i18next';
 import './ContentView.css';
 import { getConfig } from '../services/setupApi';
-import { API_BASE, authHeaders, credentialsMode } from '../config/apiConfig';
+import { API_BASE, serverOrigin } from '../config/apiConfig';
 import {
   updateContentConfig,
   fetchLibraryStatus,
@@ -344,7 +344,7 @@ function createLineInId(): string {
 
 function getLineInIngestBaseUrl(): string {
   if (typeof window === 'undefined') return 'http://<audioserver-host>';
-  return window.location.origin || 'http://<audioserver-host>';
+  return serverOrigin();
 }
 
 function getLineInIngestWsUrl(baseUrl: string): string {
@@ -355,7 +355,7 @@ function getLineInIngestWsUrl(baseUrl: string): string {
 
 function getLineInIngestTcpHost(): string {
   if (typeof window === 'undefined') return '<audioserver-host>';
-  return window.location.hostname || '<audioserver-host>';
+  return new URL(serverOrigin()).hostname;
 }
 
 type FileSystemEntry = {
@@ -979,7 +979,7 @@ function spotifyRedirectUri(): string {
   if (typeof window === 'undefined') {
     return '/callbacks/spotify/';
   }
-  const url = new URL(window.location.origin);
+  const url = new URL(serverOrigin());
   const host = url.hostname.toLowerCase();
   if (url.protocol === 'http:') {
     if (host === 'localhost') {
@@ -996,7 +996,7 @@ function spotifyRedirectUri(): string {
 /** True when the redirect goes to this server's self-signed certificate. */
 function spotifyRedirectNeedsCertificate(): boolean {
   if (typeof window === 'undefined') return false;
-  return window.location.protocol === 'http:' && spotifyRedirectUri().startsWith('https:');
+  return serverOrigin().startsWith('http:') && spotifyRedirectUri().startsWith('https:');
 }
 
 export default function ContentView(): JSX.Element {
@@ -1185,7 +1185,9 @@ export default function ContentView(): JSX.Element {
   const [lineInForm, setLineInForm] = React.useState<LineInFormState>(() => createEmptyLineInForm());
   const [audioServerIp, setAudioServerIp] = React.useState<string>('');
   const [sendspinClients, setSendspinClients] = React.useState<SendspinClient[]>([]);
-  const [sendspinLoading, setSendspinLoading] = React.useState(false);
+  // A ref, not state: as state it changed the callback below twice per search, and the effect that
+  // polls with it searched again the moment each one ended.
+  const sendspinBusyRef = React.useRef(false);
   const [sendspinError, setSendspinError] = React.useState<string | null>(null);
   const [customRadios, setCustomRadios] = React.useState<CustomRadioEntry[]>([]);
   const [customRadioLoading, setCustomRadioLoading] = React.useState(true);
@@ -1468,7 +1470,8 @@ export default function ContentView(): JSX.Element {
         setSpotifyState({ refreshPending: false });
         return;
       }
-      if (attempts >= 6) {
+      // Five minutes: signing in means a password, sometimes a code, and a certificate warning.
+      if (attempts >= 75) {
         setSpotifyState({ refreshPending: false });
       }
     };
@@ -1717,13 +1720,13 @@ export default function ContentView(): JSX.Element {
             };
             coversMap[storage.id] = Array.isArray(covers.covers) ? covers.covers : [];
           } catch {
-            statsMap[storage.id] = { tracks: 0, albums: 0, artists: 0 };
-            coversMap[storage.id] = [];
+            // Keeps what is on screen: this runs every 15 seconds, and one failed answer is not an
+            // empty library.
           }
         }),
       );
-      setLibraryStorageStats(statsMap);
-      setLibraryStorageCovers(coversMap);
+      setLibraryStorageStats((prev) => ({ ...prev, ...statsMap }));
+      setLibraryStorageCovers((prev) => ({ ...prev, ...coversMap }));
     },
     [shareCoverSlots],
   );
@@ -1758,11 +1761,11 @@ export default function ContentView(): JSX.Element {
       setCustomRadios(Array.isArray(payload.stations) ? payload.stations : []);
     } catch (err) {
       setCustomRadios([]);
-      setCustomRadioError(err instanceof Error ? err.message : 'Failed to load custom streams');
+      setCustomRadioError(err instanceof Error ? err.message : t('content.radio.custom.feedback.loadFailed'));
     } finally {
       setCustomRadioLoading(false);
     }
-  }, []);
+  }, [t]);
 
   React.useEffect(() => {
     void refreshCustomRadios();
@@ -1971,7 +1974,9 @@ export default function ContentView(): JSX.Element {
   const closeBridgeModal = (resetFeedback = true): void => {
     setSpotifyState({
       bridgeModalOpen: false,
-      bridgeFeedback: resetFeedback ? null : bridgeFeedback,
+      // Left out rather than copied: the value this render knows is older than the message the
+      // save just set, and would put a previous attempt's error back in its place.
+      ...(resetFeedback ? { bridgeFeedback: null } : {}),
       bridgeForm: createEmptyBridgeForm(),
       bridgeEditingId: null,
       bridgeEditingLabel: null,
@@ -1997,6 +2002,7 @@ export default function ContentView(): JSX.Element {
     libraryStatusRef.current = libraryStatus;
     if (prev === 1 && libraryStatus !== 1) {
       void refreshLibraryCovers(false);
+      setLibraryBrowseToken((v) => v + 1);
     }
   }, [libraryStatus, refreshLibraryCovers]);
 
@@ -2025,7 +2031,6 @@ export default function ContentView(): JSX.Element {
 
   // Removing TuneIn = clearing the username (it stops surfacing presets).
   const handleRemoveTuneIn = async (): Promise<void> => {
-    dispatchRadio({ type: 'update', payload: { username: '' } });
     try {
       await updateContentConfig({ radio: { tuneInUsername: null } });
       setRadioState({ username: '', initialUsername: '' });
@@ -2035,8 +2040,9 @@ export default function ContentView(): JSX.Element {
     }
   };
 
-  const handleSaveRadio = async (): Promise<void> => {
-    if (radioSaving) return;
+  /** Resolves to whether it was saved. */
+  const handleSaveRadio = async (): Promise<boolean> => {
+    if (radioSaving) return false;
     setRadioState({ saving: true, feedback: null });
     try {
       const trimmed = radioUsername.trim();
@@ -2049,6 +2055,7 @@ export default function ContentView(): JSX.Element {
         feedback: { type: 'success', message: t('content.radio.feedback.saved') },
       });
       await validateTuneIn(trimmed);
+      return true;
     } catch (err) {
       setRadioState({
         feedback: {
@@ -2056,13 +2063,23 @@ export default function ContentView(): JSX.Element {
           message: err instanceof Error ? err.message : t('content.radio.feedback.saveFailed'),
         },
       });
+      return false;
     } finally {
       setRadioState({ saving: false });
     }
   };
 
-  const handleSaveSpotify = async (): Promise<void> => {
-    if (!spotifyDirty || spotifySaving) return;
+  /** Closed without saving: the field goes back to what the server has. */
+  const closeTuneInModal = (): void => {
+    setTuneInModalOpen(false);
+    setRadioState({ username: initialRadioUsername });
+    if (radioCheckedFor !== initialRadioUsername.trim()) void validateTuneIn(initialRadioUsername);
+  };
+
+  /** Resolves to whether the id on screen is the one the server has. */
+  const handleSaveSpotify = async (): Promise<boolean> => {
+    if (!spotifyDirty) return true;
+    if (spotifySaving) return false;
     setSpotifyState({ saving: true, feedback: null });
     try {
       await updateContentConfig({
@@ -2074,6 +2091,7 @@ export default function ContentView(): JSX.Element {
         initialClientId: spotifyClientId,
         feedback: { type: 'success', message: t('content.spotify.feedback.saved') },
       });
+      return true;
     } catch (err) {
       setSpotifyState({
         feedback: {
@@ -2081,6 +2099,7 @@ export default function ContentView(): JSX.Element {
           message: err instanceof Error ? err.message : t('content.spotify.feedback.saveFailed'),
         },
       });
+      return false;
     } finally {
       setSpotifyState({ saving: false });
     }
@@ -2584,13 +2603,13 @@ export default function ContentView(): JSX.Element {
         ...(customRadioForm.source ? { source: customRadioForm.source } : {}),
       });
       setCustomRadios((prev) => [...prev, station]);
-      setCustomRadioFeedback({ type: 'success', message: 'Station added' });
+      setCustomRadioFeedback({ type: 'success', message: t('content.radio.custom.feedback.added') });
       setCustomRadioForm(createEmptyCustomRadioForm());
       closeCustomRadioModal(false);
     } catch (err) {
       setCustomRadioFeedback({
         type: 'error',
-        message: err instanceof Error ? err.message : 'Failed to add stream',
+        message: err instanceof Error ? err.message : t('content.radio.custom.feedback.addFailed'),
       });
     } finally {
       setCustomRadioSubmitting(false);
@@ -2603,11 +2622,11 @@ export default function ContentView(): JSX.Element {
     try {
       await deleteCustomRadioStation(id);
       setCustomRadios((prev) => prev.filter((station) => station.id !== id));
-      setCustomRadioFeedback({ type: 'success', message: 'Station removed' });
+      setCustomRadioFeedback({ type: 'success', message: t('content.radio.custom.feedback.removed') });
     } catch (err) {
       setCustomRadioFeedback({
         type: 'error',
-        message: err instanceof Error ? err.message : 'Failed to remove stream',
+        message: err instanceof Error ? err.message : t('content.radio.custom.feedback.removeFailed'),
       });
     }
   };
@@ -2616,6 +2635,7 @@ export default function ContentView(): JSX.Element {
     if (bridgeSubmitting || !bridgeFormValid) return;
     setSpotifyState({ bridgeSubmitting: true, bridgeFeedback: null });
     const provider = bridgeForm.provider.toLowerCase() as BridgeFormState['provider'];
+    // Fields shown in the form are sent even when empty: that is how the server learns they were cleared.
     const payload: CreateSpotifyBridgePayload = {
       provider,
     };
@@ -2647,7 +2667,7 @@ export default function ContentView(): JSX.Element {
       payload.ytmusicPoTokenUrl = bridgeForm.ytmusicPoTokenUrl.trim();
     }
     if (provider === 'deezer') {
-      if (bridgeForm.deezerArl.trim()) payload.deezerArl = bridgeForm.deezerArl.trim();
+      payload.deezerArl = bridgeForm.deezerArl.trim();
     }
     if (provider === 'tidal') {
       // An old hand-pasted token goes back as it came, until a sign-out clears it.
@@ -2655,17 +2675,17 @@ export default function ContentView(): JSX.Element {
         payload.tidalAccessToken = bridgeForm.tidalAccessToken.trim();
         if (bridgeForm.tidalCountryCode.trim()) payload.tidalCountryCode = bridgeForm.tidalCountryCode.trim().toUpperCase();
       }
-      if (bridgeForm.tidalClientId.trim()) payload.tidalClientId = bridgeForm.tidalClientId.trim();
-      if (bridgeForm.tidalClientSecret.trim()) payload.tidalClientSecret = bridgeForm.tidalClientSecret.trim();
+      payload.tidalClientId = bridgeForm.tidalClientId.trim();
+      payload.tidalClientSecret = bridgeForm.tidalClientSecret.trim();
       payload.tidalQuality = bridgeForm.tidalQuality;
       // Without it the server keeps the session the service already has (editing a label).
       if (bridgeForm.tidalLoginId) payload.tidalLoginId = bridgeForm.tidalLoginId;
     }
     if (provider === 'youtube') {
-      if (bridgeForm.youtubeApiKey.trim()) payload.youtubeApiKey = bridgeForm.youtubeApiKey.trim();
+      payload.youtubeApiKey = bridgeForm.youtubeApiKey.trim();
     }
     if (provider === 'soundcloud') {
-      if (bridgeForm.soundcloudOauthToken.trim()) payload.soundcloudOauthToken = bridgeForm.soundcloudOauthToken.trim();
+      payload.soundcloudOauthToken = bridgeForm.soundcloudOauthToken.trim();
     }
     if (provider === 'amazonmusic' && bridgeForm.amazonLoginId) {
       // Without it the server keeps the account's existing registration (editing a label).
@@ -2874,8 +2894,8 @@ export default function ContentView(): JSX.Element {
   }, [closeLineInModal, lineInEditingId, lineInForm, lineInInputs, lineInSubmitting, persistLineInInputs, pushAlert, t]);
 
   const handleSendspinDiscovery = React.useCallback(async (): Promise<void> => {
-    if (sendspinLoading) return;
-    setSendspinLoading(true);
+    if (sendspinBusyRef.current) return;
+    sendspinBusyRef.current = true;
     setSendspinError(null);
     try {
       const clients = await discoverSendspinSources();
@@ -2887,9 +2907,9 @@ export default function ContentView(): JSX.Element {
       setSendspinClients([]);
       setSendspinError(err instanceof Error ? err.message : t('content.linein.sendspin.discoveryFailed'));
     } finally {
-      setSendspinLoading(false);
+      sendspinBusyRef.current = false;
     }
-  }, [sendspinLoading, t]);
+  }, [t]);
 
   React.useEffect(() => {
     const needsSendspin = contentFilter === 'linein' || (lineInModalOpen && lineInForm.sourceType === 'sendspin');
@@ -3007,7 +3027,8 @@ export default function ContentView(): JSX.Element {
       loading: false,
     },
   ];
-  const hasSpotifyClientId = spotifyClientId.trim().length > 0;
+  // The saved one: counting what is being typed closed the form on its first character.
+  const hasSpotifyClientId = initialSpotifyClientId.trim().length > 0;
   const tuneInStatusLabel = (() => {
     switch (radioValidationStatus) {
       case 'checking':
@@ -3210,14 +3231,14 @@ export default function ContentView(): JSX.Element {
                 </div>
               </div>
               <div className="content-list">
-                {radioUsername.trim() ? (
+                {initialRadioUsername.trim() ? (
                   <div className="content-list-row">
                     <div className="content-list-row__main">
                       <div className="content-list-row__title">{t('content.radio.tunein.title')}</div>
                       <div className="content-list-row__meta">
                         {(radioPresetCount ?? 0) > 0
                           ? t('content.radio.summary.presets', { count: radioPresetCount ?? 0 })
-                          : radioUsername}
+                          : initialRadioUsername}
                       </div>
                     </div>
                     <div className="content-list-row__actions">
@@ -3751,7 +3772,7 @@ export default function ContentView(): JSX.Element {
                         <div className="content-list-row__main">
                           <div className="content-list-row__title">{input.name ?? '—'}</div>
                           <div className="content-list-row__meta">
-                            {input.source?.type ?? 'ingest'}
+                            {t(`content.linein.sourceLabels.${input.source?.type ?? 'ingest'}`, input.source?.type ?? 'ingest')}
                           </div>
                         </div>
                         <div className="content-list-row__actions">
@@ -4042,7 +4063,7 @@ export default function ContentView(): JSX.Element {
                       type="button"
                       className="content-spec-copy"
                       title={t('content.spotify.spec.copy')}
-                      onClick={() => void navigator.clipboard?.writeText('audioserver')}
+                      onClick={() => void copyText('audioserver')}
                     >
                       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                         <rect x="9" y="9" width="11" height="11" rx="2" />
@@ -4059,7 +4080,7 @@ export default function ContentView(): JSX.Element {
                       type="button"
                       className="content-spec-copy"
                       title={t('content.spotify.spec.copy')}
-                      onClick={() => void navigator.clipboard?.writeText(spotifyRedirectUri())}
+                      onClick={() => void copyText(spotifyRedirectUri())}
                     >
                       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                         <rect x="9" y="9" width="11" height="11" rx="2" />
@@ -4096,8 +4117,7 @@ export default function ContentView(): JSX.Element {
                     type="button"
                     className="content-btn content-btn--primary"
                     onClick={async () => {
-                      await handleSaveSpotify();
-                      if (spotifyClientId.trim().length > 0) setSpotifyClientIdEditing(false);
+                      if (await handleSaveSpotify()) setSpotifyClientIdEditing(false);
                     }}
                     disabled={spotifySaving || spotifyClientId.trim().length === 0}
                   >
@@ -4107,7 +4127,10 @@ export default function ContentView(): JSX.Element {
                     <button
                       type="button"
                       className="content-btn content-btn--sm"
-                      onClick={() => setSpotifyClientIdEditing(false)}
+                      onClick={() => {
+                        setSpotifyState({ clientId: initialSpotifyClientId });
+                        setSpotifyClientIdEditing(false);
+                      }}
                     >
                       {t('content.spotify.cancel')}
                     </button>
@@ -4325,7 +4348,7 @@ export default function ContentView(): JSX.Element {
       {tuneInModalOpen && (
         <Modal
           open
-          onClose={() => setTuneInModalOpen(false)}
+          onClose={closeTuneInModal}
           backdropClassName="bridge-modal-backdrop"
           dialogClassName="bridge-modal"
           ariaLabelledBy="tunein-title"
@@ -4344,7 +4367,7 @@ export default function ContentView(): JSX.Element {
               type="button"
               className="bridge-modal__close"
               aria-label={t('content.bridge.close')}
-              onClick={() => setTuneInModalOpen(false)}
+              onClick={closeTuneInModal}
             >
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                 <line x1="18" y1="6" x2="6" y2="18" />
@@ -4384,8 +4407,7 @@ export default function ContentView(): JSX.Element {
                 type="button"
                 className="content-btn content-btn--primary"
                 onClick={async () => {
-                  await handleSaveRadio();
-                  setTuneInModalOpen(false);
+                  if (await handleSaveRadio()) setTuneInModalOpen(false);
                 }}
                 disabled={radioSaving || !radioDirty}
               >
@@ -5489,13 +5511,13 @@ export default function ContentView(): JSX.Element {
               type="button"
               className="bridge-modal__btn"
               onClick={() => setAppleAuthOpen(false)}
-              aria-label="Close"
+              aria-label={t('content.bridge.close')}
             >
               ✕
             </button>
           </header>
           <iframe
-            title="Apple Music Sign-in"
+            title={t('content.bridge.apple.signInButton')}
             src={`${API_BASE}/applemusic/auth`}
             style={{ width: '100%', height: `${appleAuthHeight}px`, border: '0', background: 'transparent', display: 'block' }}
           />

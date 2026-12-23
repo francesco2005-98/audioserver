@@ -132,12 +132,12 @@ export class AudioSession {
    * order them describes whichever the map yields first.
    */
   private readonly createdAt = Date.now();
-  private readonly sourcePreDelayMs?: number;
+  private sourcePreDelayMs?: number;
   private sourceFormat: EngineSessionStats['sourceFormat'];
   /** Length of the source as ffmpeg reported it, or null while nobody has said (see `observeSourceDuration`). */
   private sourceDurationSec: number | null = null;
-  private readonly bitPerfect: boolean;
-  private readonly dspApplied: boolean;
+  private bitPerfect: boolean;
+  private dspApplied: boolean;
   private debugTapStream?: fs.WriteStream;
   /** @internal */ public readonly pipeSource = new PipeSourceAdapter();
   /** @internal */ public directPipeMode = false;
@@ -164,8 +164,21 @@ export class AudioSession {
   // unpipe/replace them mid-blend; see twoStagePipeline.ts for the contract.
   /** @internal */ public readonly pipeline: TwoStagePipeline;
   /** @internal */ public crossfadeActive = false;
+  /**
+   * @internal Bumped by every {@link cleanup}. A crossfade spans seconds; comparing this tells it
+   * whether the pipeline it started on still exists.
+   */
+  public generation = 0;
+  /**
+   * @internal PCM format the running encoder reads on `encoderInput`, or null when a fade cannot be
+   * decoded into it. The output's own format, except behind a live pipe: that one is fed to ffmpeg
+   * in the producer's.
+   */
+  public busSettings: AudioOutputSettings | null;
   private discardSubscribersOnStop = false;
   private restartingForEq = false;
+  /** The producer exited cleanly and its last output is still on the way; see the exit handler. */
+  private draining = false;
   /** Set while the producer is done but the buffer is being held for an output that has yet to ask. */
   private awaitingLateSubscriber: NodeJS.Timeout | null = null;
   /** @internal */ public stdoutPaused = false;
@@ -180,8 +193,8 @@ export class AudioSession {
    * source's original offset — see {@link restartForEqualizer}.
    */
   public args: FfmpegArgBuilder;
-  private readonly isAlertSource: boolean;
-  private readonly nativeFormat: SourceNativeFormat | undefined;
+  private isAlertSource: boolean;
+  private nativeFormat: SourceNativeFormat | undefined;
   // For codec streams (FLAC, etc.), store the initial header so new subscribers
   // joining mid-stream can initialize their decoders correctly.
   /** @internal */ public codecHeader: Buffer | null = null;
@@ -195,7 +208,8 @@ export class AudioSession {
      * value here — the session carries no zone semantics.
      */
     public readonly zoneId: SessionKey,
-    /** @internal */ public readonly source: PlaybackSource,
+    /** @internal What is playing. A crossfade replaces it — see {@link adoptSource}. */
+    public source: PlaybackSource,
     /** @internal */ public readonly profile: OutputProfile,
     private readonly onTerminated: () => void,
     /** @internal */ public readonly outputSettings: AudioOutputSettings,
@@ -245,6 +259,13 @@ export class AudioSession {
       const clampedAlert = Math.min(hardMax, Math.max(alertBufferBytes, hardMin));
       maxBufferBytes = Math.max(maxBufferBytes, clampedAlert);
     }
+    if (this.profile === 'pcm') {
+      // The buffer cuts chunks at its capacity. 8 KiB is not a whole number of 24-bit stereo frames,
+      // so a subscriber primed from such a cut started mid-sample and played noise.
+      const frameBytes = Math.max(1, outputSettings.channels * (outputSettings.pcmBitDepth / 8));
+      maxBufferBytes -= maxBufferBytes % frameBytes;
+    }
+    this.busSettings = outputSettings;
     this.buffer = new RollingBuffer(maxBufferBytes, isAlertSource);
     this.fanout = new SubscriberFanout(
       {
@@ -391,6 +412,24 @@ export class AudioSession {
     );
   }
 
+  /**
+   * @internal The session now plays `source`: a crossfade blended into it.
+   *
+   * Everything that restarts or describes this session reads the source, so leaving the old one in
+   * place made an equalizer change after a crossfade respawn the *previous* track.
+   */
+  public adoptSource(source: PlaybackSource): void {
+    this.source = source;
+    this.isAlertSource = false;
+    this.nativeFormat = undefined;
+    this.sourceFormat = sourceFormatFor(source, undefined);
+    this.sourceDurationSec = null;
+    this.sourcePreDelayMs = undefined;
+    this.args = this.buildArgBuilder();
+    this.bitPerfect = false;
+    this.dspApplied = !this.args.isBitPerfect(this.equalizerBands);
+  }
+
   /** @internal */ public alignPcmChunk(chunk: Buffer): Buffer | null {
     return this.pcmAligner ? this.pcmAligner.align(chunk) : chunk;
   }
@@ -462,9 +501,12 @@ export class AudioSession {
   }
 
   public start(): void {
-    if (this.process || this.engineDspMode) {
+    // `ending` never clears: a stopped session is done. A restart queued just before the stop would
+    // otherwise spawn an ffmpeg that nobody owns any more.
+    if (this.ending || this.process || this.engineDspMode) {
       return;
     }
+    this.busSettings = this.outputSettings;
     if (this.awaitingLateSubscriber) {
       // A new source supersedes whatever we were holding the old buffer for.
       clearTimeout(this.awaitingLateSubscriber);
@@ -584,40 +626,16 @@ export class AudioSession {
             earlyExit,
           });
           options.onExit?.();
-          const shouldRestartForEq = this.restartingForEq && !this.ending;
-          const wantsRestart =
-            !shouldRestartForEq && options.restartOnFailure === true && !this.ending && code !== 0;
-          const restartBudgetExhausted = this.restartAttempts >= MAX_RESTART_ATTEMPTS;
-          const shouldRestart = wantsRestart && !restartBudgetExhausted;
-          if (!shouldRestart && !shouldRestartForEq && this.shouldHoldForLateSubscriber(code, signal)) {
-            this.holdForLateSubscriber();
-            return;
+          // `exit` overtakes the output: whatever ffmpeg wrote last is still in the pipe, and tearing
+          // down here cut it off the end of the track. A clean finish waits for it; Node resumes the
+          // stream itself once the process is gone, so this cannot hang on a paused reader.
+          if (code === 0 && !signal && !this.ending && !this.restartingForEq) {
+            this.draining = proc.onceStdoutDrained(() => finishExit(code, signal));
+            if (this.draining) {
+              return;
+            }
           }
-          // When we give up (budget exhausted), suppressTermination=false so cleanup
-          // fully tears the session down instead of leaving it in limbo.
-          this.cleanup({ suppressTermination: shouldRestart || shouldRestartForEq });
-          if (shouldRestartForEq) {
-            this.restartingForEq = false;
-            setTimeout(() => this.start(), 0);
-            return;
-          }
-          if (shouldRestart) {
-            this.restartAttempts += 1;
-            this.totalRestarts += 1;
-            const delayMs = Math.min(
-              RESTART_BACKOFF_MAX_MS,
-              RESTART_BACKOFF_STEP_MS * this.restartAttempts,
-            );
-            setTimeout(() => this.start(), delayMs);
-            return;
-          }
-          if (wantsRestart && restartBudgetExhausted) {
-            this.log.error('ffmpeg restart budget exhausted; giving up', {
-              zoneId: this.zoneId,
-              profile: this.profile,
-              attempts: this.restartAttempts,
-            });
-          }
+          finishExit(code, signal);
         },
         onError: (error: NodeJS.ErrnoException) => {
           if (error.code === 'ENOENT') {
@@ -638,16 +656,59 @@ export class AudioSession {
       { logContext: { zoneId: this.zoneId, profile: this.profile } },
     );
 
+    const finishExit = (code: number | null, signal: NodeJS.Signals | null): void => {
+      this.draining = false;
+      const shouldRestartForEq = this.restartingForEq && !this.ending;
+      const wantsRestart =
+        !shouldRestartForEq && options.restartOnFailure === true && !this.ending && code !== 0;
+      const restartBudgetExhausted = this.restartAttempts >= MAX_RESTART_ATTEMPTS;
+      const shouldRestart = wantsRestart && !restartBudgetExhausted;
+      if (!shouldRestart && !shouldRestartForEq && this.shouldHoldForLateSubscriber(code, signal)) {
+        this.holdForLateSubscriber();
+        return;
+      }
+      // When we give up (budget exhausted), suppressTermination=false so cleanup
+      // fully tears the session down instead of leaving it in limbo.
+      this.cleanup({ suppressTermination: shouldRestart || shouldRestartForEq });
+      if (shouldRestartForEq) {
+        this.restartingForEq = false;
+        setTimeout(() => this.start(), 0);
+        return;
+      }
+      if (shouldRestart) {
+        this.restartAttempts += 1;
+        this.totalRestarts += 1;
+        const delayMs = Math.min(
+          RESTART_BACKOFF_MAX_MS,
+          RESTART_BACKOFF_STEP_MS * this.restartAttempts,
+        );
+        setTimeout(() => this.start(), delayMs);
+        return;
+      }
+      if (wantsRestart && restartBudgetExhausted) {
+        this.log.error('ffmpeg restart budget exhausted; giving up', {
+          zoneId: this.zoneId,
+          profile: this.profile,
+          attempts: this.restartAttempts,
+        });
+      }
+    };
+
     if (options.stdinStream) {
       options.stdinStream.pipe(proc.stdin);
-      this.pipeSource.adopt(options.stdinStream);
-      this.pipeSource.onError((err: unknown) => {
-        this.log.warn('pipe source error', {
-          zoneId: this.zoneId,
-          message: (err as { message?: string } | null)?.message || String(err),
+      // With `pipeTarget` set the adapter already holds the live producer feeding the decoder.
+      // Adopting our own stage over it dropped the producer's error handler — its next error took
+      // the server down — and left cleanup unpiping the wrong stream.
+      if (!this.pipeTarget) {
+        this.pipeSource.adopt(options.stdinStream);
+        this.pipeSource.onError((err: unknown) => {
+          this.log.warn('pipe source error', {
+            zoneId: this.zoneId,
+            message: (err as { message?: string } | null)?.message || String(err),
+          });
+          proc.stdin.destroy();
         });
-        proc.stdin.destroy();
-      });
+      }
       proc.stdin.on('error', (err: NodeJS.ErrnoException) => {
         const e = err as { code?: string; message?: string } | null;
         if (e?.code === 'EPIPE') {
@@ -683,6 +744,11 @@ export class AudioSession {
     // Never pause the encoder during an active PCM crossfade blend — the blend loop
     // writes directly to encoderInput and must not be blocked by subscriber backpressure.
     if (this.crossfadeActive) {
+      return;
+    }
+    // Only what a finished process left behind is still coming: a bounded rest that has to be read
+    // before the session can end.
+    if (this.draining) {
       return;
     }
     if (this.stdoutPaused) {
@@ -766,7 +832,8 @@ export class AudioSession {
     this.discardSubscribersOnStop = discardSubscribers;
     // In two-stage mode also kill the decoder; the encoder (this.process) is killed below.
     this.pipeline.terminateDecoder();
-    if (this.process) {
+    // While draining the process has exited already, so no exit event will come to clean up after it.
+    if (this.process && !this.draining) {
       this.process.terminate();
     } else {
       this.cleanup();
@@ -816,11 +883,12 @@ export class AudioSession {
     if (typeof resumeAtSec === 'number' && Number.isFinite(resumeAtSec) && resumeAtSec > 0) {
       this.args = this.buildArgBuilder(resumeAtSec);
     }
-    if (!this.process && !this.engineDspMode && !this.directPipeMode) {
+    if (!this.process && !this.engineDspMode && !this.directPipeMode && !this.outputReadable) {
       // Nothing is running yet; the next start() will pick up the new bands.
       return;
     }
-    if (this.ending || this.restartingForEq) {
+    // Draining: the track is over but for its last moments; there is nothing left to filter.
+    if (this.ending || this.restartingForEq || this.draining) {
       return;
     }
     this.restartingForEq = true;
@@ -828,13 +896,14 @@ export class AudioSession {
       this.process.terminate();
       return;
     }
-    if (this.pipeline.decoder) {
+    if (this.engineDspMode && this.pipeline.decoder) {
       // Engine-DSP with a PCM profile: the decoder is the only process, so its exit drives the same
       // cleanup-and-start cycle an encoder's exit would (see handleProducerEnded).
       this.pipeline.terminateDecoder();
       return;
     }
-    // Direct pipe passthrough: no child process exists to wait for, so cycle the reader in place.
+    // Direct pipe passthrough (or what a crossfade out of one left behind): no child process on the
+    // output side exists to wait for, so cycle the reader in place.
     // Without this, switching the equalizer on for a zone playing a format-matched live source did
     // nothing at all until the next track — the passthrough has no filter to change and nothing to kill.
     this.restartingForEq = false;
@@ -919,7 +988,13 @@ export class AudioSession {
   public createSubscriber(options: { primeWithBuffer?: boolean; label?: string } = {}): PassThrough | null {
     // A held session has no process left, but it is exactly the case this exists for: the buffer is
     // complete and the output arriving now is the one it was kept for.
-    if (!this.process && !this.directPipeMode && !this.engineDspMode && !this.awaitingLateSubscriber) {
+    if (
+      !this.process &&
+      !this.directPipeMode &&
+      !this.engineDspMode &&
+      !this.outputReadable &&
+      !this.awaitingLateSubscriber
+    ) {
       return null;
     }
     const primeWithBuffer = options.primeWithBuffer !== false;
@@ -1122,6 +1197,9 @@ export class AudioSession {
 
   /** @internal */ public cleanup(options: { suppressTermination?: boolean } = {}): void {
     const suppressTermination = options.suppressTermination === true;
+    this.generation += 1;
+    this.crossfadeActive = false;
+    this.draining = false;
     if (this.awaitingLateSubscriber) {
       clearTimeout(this.awaitingLateSubscriber);
       this.awaitingLateSubscriber = null;
@@ -1139,6 +1217,11 @@ export class AudioSession {
     }
     this.engineDspMode = false;
     this.outputReadable = undefined;
+    // The encoder can go first (a crash, an equalizer respawn). Its decoder would then sit blocked on
+    // a pipe nobody reads for the life of the server.
+    this.pipeline.terminateDecoder();
+    this.pipeline.pcmPipe = undefined;
+    this.pipeline.encoderInput = undefined;
     if (suppressTermination) {
       // ffmpeg is restarting; chain existing waiters to the next arm() cycle so the
       // position ticker does not start prematurely before the restarted process produces output.

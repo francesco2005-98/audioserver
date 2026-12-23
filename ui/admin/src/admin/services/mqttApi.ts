@@ -1,5 +1,6 @@
-import { API_BASE } from '../config/apiConfig';
-import { authHeaders, credentialsMode } from '../config/apiConfig';
+import { API_BASE, authHeaders, credentialsMode } from '../config/apiConfig';
+import { serviceErrorText } from './errorText';
+import { emitAuthReset } from './http';
 
 /**
  * Everything the MQTT panel needs, in one call.
@@ -108,8 +109,9 @@ function init(extra: RequestInit = {}): RequestInit {
 
 export async function getMqttStatus(): Promise<MqttStatus> {
   const res = await fetch(`${API_BASE}/mqtt/status`, init());
+  if (res.status === 401) emitAuthReset();
   if (!res.ok) {
-    throw new Error(`Failed to load MQTT status (${res.status})`);
+    throw new Error(`${serviceErrorText('Failed to load MQTT status')} (${res.status})`);
   }
   return (await res.json()) as MqttStatus;
 }
@@ -128,13 +130,14 @@ export async function updateMqttConfig(payload: MqttConfigPayload): Promise<Mqtt
       body: JSON.stringify(payload),
     }),
   );
+  if (res.status === 401) emitAuthReset();
   if (!res.ok) {
     const body = (await res.json().catch(() => null)) as
       | { error?: string; message?: string }
       | null;
     throw new MqttConfigError(
       body?.error ?? 'request-failed',
-      body?.message ?? `Failed to save MQTT settings (${res.status})`,
+      body?.message ?? `${serviceErrorText('Failed to save MQTT settings')} (${res.status})`,
     );
   }
   return (await res.json()) as MqttStatus;

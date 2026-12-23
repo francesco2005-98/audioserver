@@ -10,8 +10,10 @@ import { randomUUID } from 'node:crypto';
 import { resolveProxyHost, resolveProxyPort } from '@/shared/urlProxy';
 import { pruneExpiredSessions, type StreamProxyRoute } from '@/shared/streamProxyRoute';
 import { refreshTidalAccessToken } from '@/adapters/content/providers/tidal/tidalLogin';
+import { registerTidalTokenRenewer } from '@/adapters/content/providers/tidal/tidalTokenRenewal';
 
 const TIDAL_API_BASE = 'https://api.tidal.com/v1';
+const REQUEST_TIMEOUT_MS = 10_000;
 
 type TidalPlaybackResult = {
   playbackSource: PlaybackSource | null;
@@ -39,9 +41,12 @@ export class TidalStreamService {
   private readonly bridgesById = new Map<string, StreamingServiceConfig>();
   private readonly proxySessions = new Map<string, TidalProxySession>();
   private readonly configPort: ConfigPort;
+  /** One renewal per account at a time: Tidal may rotate the refresh token it is given. */
+  private readonly refreshInFlight = new Map<string, Promise<boolean>>();
 
   constructor(private readonly notifyOutputError: OutputErrorHandler, configPort: ConfigPort) {
     this.configPort = configPort;
+    registerTidalTokenRenewer((providerId, staleToken) => this.renewToken(providerId, staleToken));
   }
 
   public configureFromConfig(): void {
@@ -151,12 +156,47 @@ export class TidalStreamService {
     return { providerId: parsed.providerKey, trackId: parsed.id, bridge };
   }
 
+  /** A working access token for the catalogue side, or null when the session is over. */
+  private async renewToken(providerId: string, staleToken: string): Promise<string | null> {
+    const bridge = findBridgeForProviderKey(providerId, this.bridgesByProvider, this.bridgesById);
+    if (!bridge) return null;
+    return (await this.renewStaleToken(bridge, staleToken))
+      ? (bridge.tidalAccessToken?.trim() ?? null)
+      : null;
+  }
+
+  private async renewStaleToken(
+    bridge: StreamingServiceConfig,
+    staleToken: string,
+  ): Promise<boolean> {
+    const current = bridge.tidalAccessToken?.trim();
+    // Someone else renewed it since this caller read it.
+    if (current && current !== staleToken) return true;
+    let inFlight = this.refreshInFlight.get(bridge.id);
+    if (!inFlight) {
+      inFlight = this.refreshBridgeToken(bridge).finally(() => {
+        this.refreshInFlight.delete(bridge.id);
+      });
+      this.refreshInFlight.set(bridge.id, inFlight);
+    }
+    return inFlight;
+  }
+
   private async refreshBridgeToken(bridge: StreamingServiceConfig): Promise<boolean> {
     const refreshToken = bridge.tidalRefreshToken?.trim();
     const clientId = bridge.tidalClientId?.trim();
     const clientSecret = bridge.tidalClientSecret?.trim();
     if (!refreshToken || !clientId || !clientSecret) return false;
-    const next = await refreshTidalAccessToken({ clientId, clientSecret, refreshToken });
+    let next: Awaited<ReturnType<typeof refreshTidalAccessToken>>;
+    try {
+      next = await refreshTidalAccessToken({ clientId, clientSecret, refreshToken });
+    } catch (err) {
+      this.log.warn('tidal token renewal failed', {
+        bridgeId: bridge.id,
+        message: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
     if (!next) {
       bridge.tidal = { ...bridge.tidal, refreshError: 'Tidal did not renew the session. Sign in again.' };
       return false;
@@ -200,9 +240,14 @@ export class TidalStreamService {
       url.searchParams.set('countryCode', request.bridge.tidalCountryCode);
     }
     try {
-      let res = await fetch(url.toString(), { headers: this.buildHeaders(request.bridge) });
-      if (res.status === 401 && (await this.refreshBridgeToken(request.bridge))) {
-        res = await fetch(url.toString(), { headers: this.buildHeaders(request.bridge) });
+      const attempt = (): Promise<Response> =>
+        fetch(url.toString(), {
+          headers: this.buildHeaders(request.bridge),
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        });
+      let res = await attempt();
+      if (res.status === 401 && (await this.renewStaleToken(request.bridge, token))) {
+        res = await attempt();
       }
       if (!res.ok) {
         this.log.warn('tidal playback info failed', { status: res.status, trackId: request.trackId });

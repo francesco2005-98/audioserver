@@ -172,6 +172,8 @@ export class Ap2Sender implements AirplaySender {
 
     if (this.sender) {
       this.ring.attach(source);
+      // Back on after a pause, which stopped the loop but kept the session.
+      this.startSendLoop();
       return true;
     }
     if (this.starting) {
@@ -248,6 +250,12 @@ export class Ap2Sender implements AirplaySender {
     // the lead is what bounds that.
     this.ring.clear();
     this.ring.attach(source);
+    // Another track picked while paused arrives here without a resume. Without this the session
+    // stayed up, the output counted as playing, and not one packet was sent.
+    this.paused = false;
+    if (this.sender) {
+      this.startSendLoop();
+    }
   }
 
   public async setVolume(volume: number): Promise<void> {

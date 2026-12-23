@@ -65,6 +65,8 @@ export class GroupingCoordinator {
       id: _id,
       name: _name,
       volume: _volume,
+      // Mute is a way of setting this zone's own volume, so it stays with it.
+      muted: _muted,
       eq: _eq,
       ...rest
     } = patch;

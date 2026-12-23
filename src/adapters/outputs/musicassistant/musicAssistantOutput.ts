@@ -75,6 +75,12 @@ export class MusicAssistantOutput implements ZoneOutput {
   private api: MusicAssistantApi | null;
   private unavailableReason: string | null = null;
   private loggedReason: string | null = null;
+  private disposed = false;
+  /**
+   * The player the last stream actually went to. MA hides a protocol player behind a universal one
+   * while it plays, and then knows no player by the configured id: commands have to follow.
+   */
+  private activePlayerId: string | null = null;
 
   constructor(
     private readonly zoneId: number,
@@ -89,7 +95,7 @@ export class MusicAssistantOutput implements ZoneOutput {
   }
 
   public isReady(): boolean {
-    if (!this.api) this.api = this.acquireApi();
+    this.ensureApi();
     return this.api !== null;
   }
 
@@ -117,7 +123,7 @@ export class MusicAssistantOutput implements ZoneOutput {
   }
 
   public async play(session: PlaybackSession): Promise<void> {
-    if (!this.api) this.api = this.acquireApi();
+    this.ensureApi();
     if (!this.api) {
       this.log.warn('MA play skipped; api unavailable', {
         zoneId: this.zoneId,
@@ -141,6 +147,8 @@ export class MusicAssistantOutput implements ZoneOutput {
       this.log.warn('MA play skipped; could not resolve target player', { zoneId: this.zoneId });
       return;
     }
+    if (this.disposed || !this.api) return;
+    this.activePlayerId = targetPlayerId;
     try {
       this.log.info('MA stream play_media', {
         zoneId: this.zoneId,
@@ -179,7 +187,7 @@ export class MusicAssistantOutput implements ZoneOutput {
    * anything still in flight after that is an announcement being played.
    */
   public async playNativeAlert(request: NativeAlertRequest): Promise<boolean> {
-    if (!this.api) this.api = this.acquireApi();
+    this.ensureApi();
     const api = this.api;
     if (!api) {
       return false;
@@ -245,11 +253,11 @@ export class MusicAssistantOutput implements ZoneOutput {
   }
 
   public async setVolume(level: number): Promise<void> {
-    if (!this.api) this.api = this.acquireApi();
+    this.ensureApi();
     if (!this.api) return;
     const volumeLevel = Math.max(0, Math.min(100, Math.round(level)));
     try {
-      await this.api.playerCommand(this.playerId, 'volume_set', { volume_level: volumeLevel });
+      await this.api.playerCommand(this.commandPlayerId(), 'volume_set', { volume_level: volumeLevel });
     } catch (err) {
       this.log.warn('volume_set failed', {
         zoneId: this.zoneId,
@@ -260,6 +268,7 @@ export class MusicAssistantOutput implements ZoneOutput {
   }
 
   public dispose(): void {
+    this.disposed = true;
     if (this.api) {
       this.api.release();
       this.api = null;
@@ -284,10 +293,10 @@ export class MusicAssistantOutput implements ZoneOutput {
   }
 
   private async sendCommand(command: string): Promise<void> {
-    if (!this.api) this.api = this.acquireApi();
+    this.ensureApi();
     if (!this.api) return;
     try {
-      await this.api.playerCommand(this.playerId, command);
+      await this.api.playerCommand(this.commandPlayerId(), command);
     } catch (err) {
       this.log.warn('player command failed', {
         zoneId: this.zoneId,
@@ -296,6 +305,15 @@ export class MusicAssistantOutput implements ZoneOutput {
         message: err instanceof Error ? err.message : String(err),
       });
     }
+  }
+
+  private commandPlayerId(): string {
+    return this.activePlayerId ?? this.playerId;
+  }
+
+  /** The bridge may be configured after this output. A disposed output must not take a new hold. */
+  private ensureApi(): void {
+    if (!this.api && !this.disposed) this.api = this.acquireApi();
   }
 
   private acquireApi(): MusicAssistantApi | null {

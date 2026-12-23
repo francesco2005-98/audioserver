@@ -24,6 +24,8 @@ const ENDPOINT = 'https://musicbrainz.org/ws/2';
  */
 export const MUSICBRAINZ_USER_AGENT = 'audioserver/1.0 (+https://github.com/audioserver)';
 
+const REQUEST_TIMEOUT_MS = 10_000;
+
 /** A little over a second, because their limiter counts arrival time and ours counts departure. */
 const MIN_INTERVAL_MS = 1100;
 
@@ -79,6 +81,7 @@ export async function musicBrainzJson<T>(
   try {
     const response = await fetch(url.toString(), {
       headers: { 'User-Agent': MUSICBRAINZ_USER_AGENT, Accept: 'application/json' },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
     if (response.status === 404) {
       return null;

@@ -230,16 +230,50 @@ export class FfmpegProcess {
     this.armKillTimer();
   }
 
-  /** Strip all listeners and stop the kill-timer. Used on cleanup / restart. */
+  /**
+   * Call back once stdout has been read dry, or return false when it already has.
+   *
+   * `exit` says the process is gone, not that its output has arrived: the kernel still holds what it
+   * wrote last. `close` is the event that waits for both.
+   */
+  public onceStdoutDrained(callback: () => void): boolean {
+    const stdout = this.proc.stdout;
+    if (stdout.readableEnded || stdout.destroyed) {
+      return false;
+    }
+    this.proc.once('close', callback);
+    return true;
+  }
+
+  /**
+   * Strip all listeners. Used on cleanup / restart. Nobody can reach the process after this, so one
+   * that is still running is taken down here rather than left behind blocked on a pipe nobody reads.
+   */
   public detach(): void {
     this.proc.removeAllListeners();
     this.proc.stdout?.removeAllListeners();
     this.proc.stderr?.removeAllListeners();
     this.clearKillTimer();
+    if (this.exited || this.proc.pid === undefined) {
+      return;
+    }
+    // Our own exit tracking went with the listeners above, and an 'error' without one would throw.
+    this.proc.once('exit', () => {
+      this.exited = true;
+      this.clearKillTimer();
+    });
+    this.proc.on('error', () => undefined);
+    // A process blocked writing to a pipe nobody reads only acts on SIGTERM once that write returns.
+    this.proc.stdout.resume();
+    this.proc.stderr.resume();
+    this.terminate();
   }
 
   private armKillTimer(): void {
     this.clearKillTimer();
+    if (this.exited) {
+      return;
+    }
     this.killTimer = setTimeout(() => {
       // NB: proc.killed only means "a signal was delivered", not "the process
       // exited" — so it is true right after the SIGTERM above and must NOT gate

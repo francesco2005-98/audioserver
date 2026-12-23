@@ -46,6 +46,9 @@ export class ZoneAudioPreferences {
     this.outputOverrides.set(zoneId, override);
     if (override.profile) {
       this.profileOverrides.set(zoneId, override.profile);
+    } else {
+      // The override is replaced as a whole; one without a profile must not inherit the last one's.
+      this.profileOverrides.delete(zoneId);
     }
   }
 

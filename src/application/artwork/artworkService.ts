@@ -5,6 +5,9 @@ import { createLogger } from '@/shared/logging/logger';
 import { COVER_ART_MAX_BYTES, isHttpUrl } from '@/shared/coverArt';
 import { derivePalette, type ArtworkPalette } from '@/application/artwork/artworkPalette';
 
+/** Nobody is still looking at a cover that takes longer than this. */
+const FETCH_TIMEOUT_MS = 15_000;
+
 export type DecodedArtwork = Awaited<ReturnType<typeof Jimp.read>>;
 
 /** How many cover URLs keep a derived palette. Six RGB triples each — the map is bytes, not images. */
@@ -167,9 +170,16 @@ export class ArtworkService {
         res.on('error', () => resolve(null));
       };
       const client = url.startsWith('https') ? httpsRequest : httpRequest;
-      const req = client(url, handler);
-      req.on('error', () => resolve(null));
-      req.end();
+      try {
+        // Without a limit a server that accepts and then says nothing holds the url in `inFlight`,
+        // and with it every later request for that cover.
+        const req = client(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }, handler);
+        req.on('error', () => resolve(null));
+        req.end();
+      } catch {
+        // Thrown at once for a url `new URL` rejects, such as a bad port.
+        resolve(null);
+      }
     });
   }
 }

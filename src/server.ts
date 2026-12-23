@@ -7,9 +7,12 @@ assertSupportedNodeVersion();
 
 const runtime = createRuntime();
 
+// Before the start, which can take a minute: without the handlers a stop in that time kills the
+// process mid-write, and a stray rejection from one provider ends the whole server.
+registerShutdownHandlers(runtime);
+
 runtime
   .start()
-  .then(() => registerShutdownHandlers(runtime))
   .catch((error) => {
     const log = createLogger('Server');
     const message = error instanceof Error ? error.message : String(error);

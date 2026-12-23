@@ -19,6 +19,21 @@ import type { OutputProfile, PlaybackSource } from '@/engine/audioSession';
 export const FFMPEG_LOW_LATENCY_ARGS: readonly string[] = [
   '-fflags', 'nobuffer', '-probesize', '32k', '-analyzeduration', '0',
 ];
+/**
+ * For files and URLs: the same quick start, minus `nobuffer`.
+ *
+ * That flag does not shorten the start — it *throws away* the packets read while probing. On a tap of
+ * something live that is fine; on a track it cuts off the opening, measured at 1.28 s of a 128 kbit/s
+ * MP3 and 0.19 s of a WAV. The time to the first output is the same either way.
+ */
+export const FFMPEG_TRACK_ARGS: readonly string[] = ['-probesize', '32k', '-analyzeduration', '0'];
+/**
+ * For raw PCM whose format is spelled out: there is nothing to probe, so probe next to nothing. With
+ * the 32 KB above, `nobuffer` discarded the first 0.19 s of every live pipe.
+ */
+export const FFMPEG_RAW_PCM_ARGS: readonly string[] = [
+  '-fflags', 'nobuffer', '-probesize', '32', '-analyzeduration', '0',
+];
 export const FFMPEG_BUFFERED_ARGS: readonly string[] = [
   '-probesize', '256k', '-analyzeduration', '1M',
 ];
@@ -275,7 +290,7 @@ export class FfmpegArgBuilder {
           ? ['-re']
           : [];
       return [
-        ...(lowLatency ? FFMPEG_LOW_LATENCY_ARGS : FFMPEG_BUFFERED_ARGS),
+        ...(lowLatency ? FFMPEG_TRACK_ARGS : FFMPEG_BUFFERED_ARGS),
         '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5',
         ...tlsArgs, ...decryptionArgs, ...headerArgs, ...inputFormatArgs,
         ...realtimeArgs,
@@ -290,7 +305,7 @@ export class FfmpegArgBuilder {
       const format = this.source.format ?? 's16le';
       const paceInput = this.source.realTime !== false;
       return [
-        ...FFMPEG_LOW_LATENCY_ARGS,
+        ...FFMPEG_RAW_PCM_ARGS,
         ...(paceInput ? ['-re'] : []),
         '-f', format, '-ar', String(sampleRate), '-ac', String(channels),
         '-i', this.source.path,
@@ -298,7 +313,7 @@ export class FfmpegArgBuilder {
     }
 
     const loopArgs = this.source.loop ? ['-stream_loop', '-1'] : [];
-    const inputLatencyArgs = this.isAlertSource ? FFMPEG_BUFFERED_ARGS : FFMPEG_LOW_LATENCY_ARGS;
+    const inputLatencyArgs = this.isAlertSource ? FFMPEG_BUFFERED_ARGS : FFMPEG_TRACK_ARGS;
     // Pace file sources in real-time so downstream outputs (e.g., Snapcast) don't get flooded.
     const paceInput = this.source.realTime !== false;
     return [
@@ -369,11 +384,11 @@ export class FfmpegArgBuilder {
       '-ar', String(sampleRate), '-ac', String(channels),
       '-f', pcmFormatFromBitDepth(pcmBitDepth), 'pipe:1',
     ];
-    const log = ['-hide_banner', '-loglevel', this.getLogLevel()];
+    const log = ['-hide_banner', '-nostats', '-loglevel', this.getLogLevel()];
 
     if (this.source.kind === 'file') {
       const loopArgs = this.source.loop ? ['-stream_loop', '-1'] : [];
-      const latencyArgs = this.isAlertSource ? FFMPEG_BUFFERED_ARGS : FFMPEG_LOW_LATENCY_ARGS;
+      const latencyArgs = this.isAlertSource ? FFMPEG_BUFFERED_ARGS : FFMPEG_TRACK_ARGS;
       const realTimeArgs = this.source.realTime !== false ? ['-re'] : [];
       return [...log, ...latencyArgs, ...loopArgs, ...realTimeArgs,
         ...buildSeekArgs(this.source.startAtSec), '-i', this.source.path, ...pcmOut];
@@ -390,7 +405,7 @@ export class FfmpegArgBuilder {
       const realTimeArgs = this.source.realTime !== false ? ['-re'] : [];
       return [
         ...log,
-        ...(lowLatency ? FFMPEG_LOW_LATENCY_ARGS : FFMPEG_BUFFERED_ARGS),
+        ...(lowLatency ? FFMPEG_TRACK_ARGS : FFMPEG_BUFFERED_ARGS),
         '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5',
         ...tlsArgs, ...decryptionArgs, ...headerArgs, ...inputFormatArgs,
         ...realTimeArgs, ...buildSeekArgs(this.source.startAtSec), '-i', this.source.url,
@@ -401,24 +416,32 @@ export class FfmpegArgBuilder {
     return [];
   }
 
-  /** Decoder args for a fade-in source during an inline crossfade. */
-  public buildPcmDecoderArgsForSource(source: FadeInSource): string[] {
-    const { sampleRate, channels, pcmBitDepth } = this.outputSettings;
-    const pcmOut = [...this.buildBusResampleArgs(),
+  /**
+   * Decoder args for a fade-in source during an inline crossfade.
+   *
+   * @param bus Format of the PCM the blend runs in, when the running encoder reads something other
+   *   than the output format — a live pipe is fed to it in the producer's own.
+   */
+  public buildPcmDecoderArgsForSource(
+    source: FadeInSource,
+    bus: AudioOutputSettings = this.outputSettings,
+  ): string[] {
+    const { sampleRate, channels, pcmBitDepth } = bus;
+    const pcmOut = [...this.buildBusResampleArgs(bus),
       '-vn', '-acodec', pcmCodecFromBitDepth(pcmBitDepth),
       '-ar', String(sampleRate), '-ac', String(channels),
       '-f', pcmFormatFromBitDepth(pcmBitDepth), 'pipe:1'];
-    const log = ['-hide_banner', '-loglevel', this.getLogLevel()];
+    const log = ['-hide_banner', '-nostats', '-loglevel', this.getLogLevel()];
 
     if (source.kind === 'file') {
-      return [...log, ...FFMPEG_LOW_LATENCY_ARGS, '-re', '-i', source.path, ...pcmOut];
+      return [...log, ...FFMPEG_TRACK_ARGS, '-re', '-i', source.path, ...pcmOut];
     }
 
     const headerLines = source.headers ? formatHeaders(source.headers) : '';
     const headerArgs = headerLines ? ['-headers', headerLines] : [];
     const decryptionArgs = source.decryptionKey ? ['-decryption_key', source.decryptionKey] : [];
     return [
-      ...log, ...FFMPEG_LOW_LATENCY_ARGS,
+      ...log, ...FFMPEG_TRACK_ARGS,
       '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5',
       ...decryptionArgs, ...headerArgs, '-re', '-i', source.url,
       ...pcmOut,
@@ -435,19 +458,19 @@ export class FfmpegArgBuilder {
    */
   public buildPcmEncoderArgs(equalizerBands: ReadonlyArray<number> | null = null): string[] {
     const { sampleRate, channels, pcmBitDepth, mp3Bitrate } = this.outputSettings;
-    // -fflags nobuffer / -analyzeduration 0: without these, FFmpeg buffers ~5 s of raw
+    // -analyzeduration 0: without it, FFmpeg buffers ~5 s of raw
     // PCM from pipe:0 before producing its first output frame (probing raw input).
     // Since we fully specify the format, probing is unnecessary and wastes startup time.
     // The input format must track buildPcmDecoderArgs' output depth exactly — these
     // two are the same pipe.
     const pcmIn = [
-      '-fflags', 'nobuffer', '-probesize', '32', '-analyzeduration', '0',
+      '-probesize', '32', '-analyzeduration', '0',
       '-f', pcmFormatFromBitDepth(pcmBitDepth),
       '-ar', String(sampleRate), '-ac', String(channels), '-i', 'pipe:0',
     ];
 
     const filterArgs = this.buildFilterArgs(equalizerBands, { fromBus: true });
-    const log = ['-hide_banner', '-loglevel', this.getLogLevel()];
+    const log = ['-hide_banner', '-nostats', '-loglevel', this.getLogLevel()];
     const base = [...log, ...pcmIn, ...filterArgs];
 
     switch (this.profile) {
@@ -626,7 +649,7 @@ export class FfmpegArgBuilder {
     const { sampleRate, channels, pcmBitDepth, mp3Bitrate } = this.outputSettings;
     const args = [
       '-hide_banner', '-nostats', '-loglevel', this.getLogLevel(),
-      '-fflags', 'nobuffer', '-probesize', '32', '-analyzeduration', '0',
+      '-probesize', '32', '-analyzeduration', '0',
       '-f', this.engineDspEmitsFloat() ? 'f32le' : pcmFormatFromBitDepth(pcmBitDepth),
       '-ar', String(sampleRate), '-ac', String(channels), '-i', 'pipe:0',
     ];
@@ -652,13 +675,13 @@ export class FfmpegArgBuilder {
    * The conversion into the two-stage intermediate bus: soxr at our settings, dithered when the bus
    * is 16-bit. No DSP — that runs in the encoder, which is the stage crossfade leaves attached.
    */
-  private buildBusResampleArgs(): string[] {
-    const osf = sampleFormatForDepth(this.outputSettings.pcmBitDepth);
+  private buildBusResampleArgs(bus: AudioOutputSettings = this.outputSettings): string[] {
+    const osf = sampleFormatForDepth(bus.pcmBitDepth);
     return [
       '-af',
       renderFilterStage({
         kind: 'resample',
-        osr: this.outputSettings.sampleRate,
+        osr: bus.sampleRate,
         osf,
         dither: osf === 's16' ? DITHER_METHOD : null,
         async: this.source.kind !== 'pipe',

@@ -69,27 +69,27 @@ export class SlimServer extends EventEmitter {
         socket.on('error', () => this.handleDisconnect(client));
     }
     handleDisconnect(client) {
-        if (client.playerId) {
+        if (client.playerId && this.playersMap.get(client.playerId) === client) {
             this.playersMap.delete(client.playerId);
         }
     }
     handleClientEvent(player, eventType, data) {
         const playerId = player.playerId;
         if (eventType === EventType.PLAYER_CONNECTED) {
+            // The newest connection wins: a player that reconnects after a network drop leaves a
+            // half-open socket behind that still counts as connected here.
             const existing = this.playersMap.get(playerId);
-            if (existing && existing.connected) {
-                player.disconnect();
-                return;
-            }
-            if (existing) {
+            this.playersMap.set(playerId, player);
+            if (existing && existing !== player) {
                 existing.disconnect();
             }
-            this.playersMap.set(playerId, player);
         }
         if (eventType === EventType.PLAYER_DISCONNECTED) {
-            if (playerId) {
-                this.playersMap.delete(playerId);
+            // A superseded connection going away says nothing about the current one.
+            if (this.playersMap.get(playerId) !== player) {
+                return;
             }
+            this.playersMap.delete(playerId);
         }
         this.forwardEvent(playerId, eventType, data);
     }

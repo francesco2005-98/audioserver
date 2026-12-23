@@ -51,6 +51,7 @@ import {
   SpeakerGlyph,
 } from '@/art/glyphs';
 import { formatTime } from '@/lib/format';
+import { recordingKey } from '@/lib/recording';
 import { mainTitle } from '@/lib/title';
 import type { ContentAbout, ContentItem, ContentListing, ContentSection, ContentService, ContentSource } from '@/api/content';
 import type { ApiInput, ApiZoneState } from '@/api/types';
@@ -485,17 +486,6 @@ export function Tile({
 /** Songs a search shows before "all N" — see the sections loop. */
 const SONGS_FIRST = 10;
 
-/** The same recording, as a catalogue names it twice: the title and the artist, lower-cased, an edition in brackets aside. */
-function recordingKey(item: ContentItem): string {
-  const clean = (text: string) =>
-    text
-      .toLowerCase()
-      .replace(/\s*[([-].*$/, '')
-      .replace(/[^\p{L}\p{N}]+/gu, ' ')
-      .trim();
-  return `${clean(item.name)}|${clean(item.artist ?? '')}`;
-}
-
 /** One row per recording, in the order the first of each arrived; the rest wait under it. */
 function foldEditions(items: ContentItem[]): { lead: ContentItem; others: ContentItem[] }[] {
   const groups = new Map<string, { lead: ContentItem; others: ContentItem[] }>();
@@ -875,6 +865,8 @@ export function Browse({
   const [done, setDone] = useState(false);
   const [paging, setPaging] = useState(false);
   const inFlight = useRef(false);
+  /** Which listing is on the page; a next page still under way for an earlier one is dropped. */
+  const listingRun = useRef(0);
   /** The scroll container, as the observer's frame of reference — the page itself does not scroll. */
   const scroller = useRef<HTMLDivElement>(null);
   /** The mark at the end of the listing: when it comes into view, the next page is asked for. */
@@ -898,6 +890,7 @@ export function Browse({
     setListing(null);
     setRefused(null);
     setPeeks({});
+    listingRun.current += 1;
     cursor.current = 0;
     setDone(false);
     setPaging(false);
@@ -962,10 +955,15 @@ export function Browse({
       return undefined;
     }
     setSearching(true);
+    /* Answers come back in any order; only the one for the words in the field may land. */
+    let current = true;
     const timer = setTimeout(() => {
       void content
         .search(trimmed, { limit: 24 })
         .then((found) => {
+          if (!current) {
+            return;
+          }
           /*
            * Kept in its buckets, as shelves.
            *
@@ -988,9 +986,16 @@ export function Browse({
           setFailed(found.services.filter((entry) => entry.failed).map((entry) => entry.service));
           setSearching(false);
         })
-        .catch(() => setSearching(false));
+        .catch(() => {
+          if (current) {
+            setSearching(false);
+          }
+        });
     }, 260);
-    return () => clearTimeout(timer);
+    return () => {
+      current = false;
+      clearTimeout(timer);
+    };
   }, [content, query]);
 
   /* Do the results come from more than one service? Only then does a sleeve need to say whose it is. */
@@ -1087,20 +1092,23 @@ export function Browse({
       return;
     }
     const at = cursor.current;
-    const of = listing?.container?.id ?? null;
+    const run = listingRun.current;
     inFlight.current = true;
     setPaging(true);
     void content
       .browse(here.id, at, PAGE)
       .then((next) => {
+        // A page that arrives after you have moved on belongs to the listing you left.
+        if (run !== listingRun.current) {
+          return;
+        }
         const fresh = next.items ?? [];
         cursor.current = at + fresh.length;
         if (fresh.length < PAGE) {
           setDone(true);
         }
         setListing((cur) => {
-          // A page that arrives after you have moved on belongs to the listing you left.
-          if (!cur || (cur.container?.id ?? null) !== of) {
+          if (!cur) {
             return cur;
           }
           const held = new Set(cur.items.map((item) => item.id));
@@ -1114,13 +1122,17 @@ export function Browse({
       .catch(() => {
         // A failed page is the end of the listing as far as this view is concerned: retrying on every
         // scroll event would hammer a provider that is already not answering.
-        setDone(true);
+        if (run === listingRun.current) {
+          setDone(true);
+        }
       })
       .finally(() => {
-        inFlight.current = false;
-        setPaging(false);
+        if (run === listingRun.current) {
+          inFlight.current = false;
+          setPaging(false);
+        }
       });
-  }, [content, here.id, listing]);
+  }, [content, here.id]);
 
   /*
    * Paging by looking, not by pressing.
@@ -1144,7 +1156,9 @@ export function Browse({
     );
     watch.observe(mark);
     return () => watch.disconnect();
-  }, [more, grow]);
+    // `listing` as well: a page too short to push the mark out of reach leaves it standing in view, and
+    // an observer only reports a change — a new one is what asks again.
+  }, [more, grow, listing]);
 
   // Search comes back in buckets and is rendered as shelves, so it takes the sections slot and leaves
   // the flat one empty — the two are never both populated.
@@ -1465,7 +1479,7 @@ export function Browse({
             <Empty
               query={query}
               name={here.label ?? container?.name ?? null}
-              refused={refused}
+              refused={query ? null : refused}
               serviceName={(id) => services.find((service) => service.id === id || id.startsWith(`${service.id}@`))?.name ?? id}
               onRetry={() => setAttempt((n) => n + 1)}
             />
@@ -1928,7 +1942,8 @@ function InputGlyph({ icon }: { icon: string }) {
  */
 export function Sources({ zone, zones, onDone }: { zone: ApiZoneState | null; zones: ApiZoneState[]; onDone: () => void }) {
   const api = useApi();
-  const [inputs, setInputs] = useState<ApiInput[]>([]);
+  /* Null until the server has said: "nothing wired in" is a claim, not a way to wait. */
+  const [inputs, setInputs] = useState<ApiInput[] | null>(null);
 
   useEffect(() => {
     void api
@@ -1962,7 +1977,7 @@ export function Sources({ zone, zones, onDone }: { zone: ApiZoneState | null; zo
           <h1 className="disp cx-browse-title">Inputs</h1>
         </div>
 
-        {inputs.length === 0 ? (
+        {inputs === null ? null : inputs.length === 0 ? (
           /* An empty room, not an empty page: say what would appear here and where it is set up. */
           <div className="cx-inputs-empty">
             <p className="cx-browse-empty mono">nothing wired in yet</p>

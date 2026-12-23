@@ -14,7 +14,7 @@ import type { ContentFolderItem } from '@/ports/ContentTypes';
 import { forLoxoneFolder } from '@/adapters/loxone/commands/utils/loxoneItems';
 import { toProviderNode, rootItemsForLoxone } from '@/adapters/loxone/commands/utils/loxoneServiceFolders';
 import type { LoxoneWsNotifier } from '@/adapters/loxone/ws/notifier';
-import { decodeBase64Segment, safeJsonParse } from '@/adapters/loxone/commands/utils/payload';
+import { decodeBase64Segment, parseEncodedPayload, safeJsonParse } from '@/adapters/loxone/commands/utils/payload';
 import { decryptWithAudioCfgKey } from '@/adapters/loxone/commands/handlers/configHandlers';
 import { createLogger } from '@/shared/logging/logger';
 
@@ -163,10 +163,10 @@ export function createProviderHandlers(contentManager: ContentManager, notifier:
           }
         }
 
-        const playlists = await contentManager.getPlaylists(service, user, start, limit);
+        const { items: playlists, total } = await contentManager.listLocalPlaylists(start, limit);
         const items = playlists.map((entry, idx) => buildPlaylistItem(entry, start + idx));
         return buildResponse(command, 'getplaylists2', [
-          { id: rootId, name: 'Playlists', totalitems: items.length, start, items },
+          { id: rootId, name: 'Playlists', totalitems: total, start, items },
         ]);
       }
       const start = parseNumberPart(parts[5], 0);
@@ -228,13 +228,11 @@ export function createProviderHandlers(contentManager: ContentManager, notifier:
     },
     audioCfgStorageAdd: async (command: string) => {
       const parts = splitCommand(command);
-      const encoded = decodeSegment(parts[4]);
-      if (!encoded) {
+      if (!parts[4]) {
         return buildResponse(command, 'storage', { configerror: 1 });
       }
 
-      const jsonStr = decodeBase64Segment(decodeURIComponent(encoded));
-      const payload = safeJsonParse<any>(jsonStr);
+      const payload = parseEncodedPayload<any>(command, 4);
       if (!payload || !payload.server || !payload.folder || !payload.name) {
         return buildResponse(command, 'storage', { configerror: 1 });
       }

@@ -240,6 +240,9 @@ export class AlacDecoder {
     }
     decodeMono(reader) {
         const { count, uncompressedBytes, notCompressed } = this.readFrameHeader(reader);
+        if (count > this.config.framesPerPacket) {
+            return null; // a 32-bit size off the wire: never allocate by it unchecked
+        }
         const readSampleSize = this.config.bitDepth - uncompressedBytes * 8;
         const out = Buffer.alloc(count * 2);
         if (notCompressed) {
@@ -277,6 +280,9 @@ export class AlacDecoder {
     }
     decodeStereo(reader) {
         const { count, uncompressedBytes, notCompressed } = this.readFrameHeader(reader);
+        if (count > this.config.framesPerPacket) {
+            return null; // a 32-bit size off the wire: never allocate by it unchecked
+        }
         // Stereo carries one extra bit of headroom: the mid/side transform can
         // produce a difference that needs it.
         const readSampleSize = this.config.bitDepth - uncompressedBytes * 8 + 1;

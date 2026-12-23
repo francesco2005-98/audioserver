@@ -8,6 +8,7 @@ export class SnapcastTcpServer {
   private readonly log = createLogger('Http', 'SnapcastTcp');
   private server?: net.Server;
   private port: number | null = null;
+  private readonly sockets = new Set<net.Socket>();
 
   constructor(private readonly core: SnapcastCore) {}
 
@@ -17,15 +18,24 @@ export class SnapcastTcpServer {
     }
     const port = this.resolvePort();
     const host = this.resolveHost();
-    this.server = net.createServer((socket) => this.core.handleTcpConnection(socket));
+    const server = net.createServer((socket) => {
+      this.sockets.add(socket);
+      socket.on('close', () => this.sockets.delete(socket));
+      this.core.handleTcpConnection(socket);
+    });
+    this.server = server;
     await new Promise<void>((resolve, reject) => {
-      this.server!
+      server
         .listen(port, host, () => {
           this.log.info('snapcast tcp listening', { host, port });
           this.port = port;
           resolve();
         })
-        .on('error', reject);
+        .on('error', (error) => {
+          // A server that never listened must not count as started, or a later start is skipped.
+          if (this.port === null && this.server === server) this.server = undefined;
+          reject(error);
+        });
     });
   }
 
@@ -36,7 +46,12 @@ export class SnapcastTcpServer {
     const server = this.server;
     this.server = undefined;
     this.port = null;
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    // `close` waits for every open connection, and a snapclient stays connected for good.
+    const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+    for (const socket of this.sockets) {
+      socket.destroy();
+    }
+    await closed;
   }
 
   public getAdvertisePort(): number | null {

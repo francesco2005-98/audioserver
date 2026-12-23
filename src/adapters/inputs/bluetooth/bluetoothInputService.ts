@@ -77,7 +77,17 @@ export class BluetoothInputService {
       if (bluetooth?.enabled !== true || !deviceId) {
         continue;
       }
-      wanted.set(zone.id, bluetoothClientId(deviceId));
+      const clientId = bluetoothClientId(deviceId);
+      if ([...wanted.values()].includes(clientId)) {
+        // One radio is one stream. A second set of hooks on it wrote every packet twice, into the
+        // room that has it, and what came out was noise.
+        this.log.warn('two zones name the same bluetooth device; the first one has it', {
+          zoneId: zone.id,
+          clientId,
+        });
+        continue;
+      }
+      wanted.set(zone.id, clientId);
     }
 
     for (const [zoneId, entry] of this.zones.entries()) {

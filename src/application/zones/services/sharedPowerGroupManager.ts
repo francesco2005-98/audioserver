@@ -9,6 +9,8 @@ import {
   isPowerOnMode,
   normalizePlaybackPreDelayMs,
   normalizePowerManagerConfig,
+  powerActionsEqual,
+  releasePowerActions,
 } from '@/application/zones/services/powerManager';
 
 type GroupRuntime = {
@@ -38,8 +40,17 @@ export class SharedPowerGroupManager {
     private readonly executor: PowerManagerExecutor = new SystemPowerManagerExecutor(),
   ) {}
 
+  /**
+   * Take over a new set of groups and members.
+   *
+   * This runs on every config push and every time a browser zone registers, with rooms playing.
+   * A group that still switches the same thing therefore keeps its runtime: started from scratch
+   * it believed its amp was off, so the last room stopping changed nothing and the amp stayed on.
+   */
   public configure(powerGroups: PowerGroupConfig[] | null | undefined, zones: ZoneConfig[]): void {
-    this.clearAll();
+    const previous = new Map(this.groups);
+    this.groups.clear();
+    this.zoneBindings.clear();
 
     const configuredGroups = Array.isArray(powerGroups) ? powerGroups : [];
     for (const group of configuredGroups) {
@@ -47,18 +58,33 @@ export class SharedPowerGroupManager {
       if (!id) {
         continue;
       }
+      const name = group.name?.trim() || id;
+      const config = normalizePowerManagerConfig(group.powerManager ?? null);
+      const wakeUpMs = normalizePlaybackPreDelayMs(group.powerManager?.playbackPreDelayMs) ?? 0;
+      const existing = previous.get(id);
+      if (existing && powerActionsEqual(existing.config.actions, config.actions)) {
+        existing.name = name;
+        existing.config = config;
+        existing.wakeUpMs = wakeUpMs;
+        this.groups.set(id, existing);
+        previous.delete(id);
+        continue;
+      }
       const runtime: GroupRuntime = {
         id,
-        name: group.name?.trim() || id,
-        config: normalizePowerManagerConfig(group.powerManager ?? null),
-        wakeUpMs: normalizePlaybackPreDelayMs(group.powerManager?.playbackPreDelayMs) ?? 0,
+        name,
+        config,
+        wakeUpMs,
         desiredSignal: 0,
         currentSignal: null,
         offTimer: null,
         inflight: Promise.resolve(),
-        activeZoneIds: new Set<number>(),
+        activeZoneIds: new Set<number>(existing?.activeZoneIds),
       };
       this.groups.set(id, runtime);
+    }
+    for (const runtime of previous.values()) {
+      this.retire(runtime);
     }
 
     for (const zone of zones) {
@@ -80,6 +106,30 @@ export class SharedPowerGroupManager {
         activeModes: normalizePowerManagerConfig(zone.powerManager ?? null).activeModes,
       });
     }
+
+    for (const runtime of this.groups.values()) {
+      for (const zoneId of runtime.activeZoneIds) {
+        if (this.zoneBindings.get(zoneId)?.groupId !== runtime.id) {
+          runtime.activeZoneIds.delete(zoneId);
+        }
+      }
+      this.setDesired(runtime, runtime.activeZoneIds.size > 0 ? 1 : 0);
+    }
+  }
+
+  /** A group that is gone, or that now switches something else: its old relay goes off. */
+  private retire(runtime: GroupRuntime): void {
+    if (runtime.offTimer) {
+      clearTimeout(runtime.offTimer);
+      runtime.offTimer = null;
+    }
+    void runtime.inflight.then(async () => {
+      if (runtime.currentSignal === 1) {
+        await releasePowerActions(this.executor, runtime.config.actions, this.log, {
+          groupId: runtime.id,
+        });
+      }
+    });
   }
 
   public onStatePatch(zoneId: number, patch: Partial<ZoneState>, nextState: ZoneState): void {
@@ -188,11 +238,10 @@ export class SharedPowerGroupManager {
     });
     runtime.offTimer = setTimeout(() => {
       runtime.offTimer = null;
-      const fresh = this.groups.get(runtime.id);
-      if (!fresh || fresh.desiredSignal !== 0) {
+      if (this.groups.get(runtime.id) !== runtime || runtime.desiredSignal !== 0) {
         return;
       }
-      this.applySignal(fresh, 0);
+      this.applySignal(runtime, 0);
     }, delayMs);
     runtime.offTimer.unref?.();
   }
@@ -200,7 +249,8 @@ export class SharedPowerGroupManager {
   private applySignal(runtime: GroupRuntime, signal: PowerSignal): void {
     runtime.inflight = runtime.inflight
       .then(async () => {
-        const fresh = this.groups.get(runtime.id);
+        // A group that was replaced meanwhile keeps books of its own (see `retire`).
+        const fresh = this.groups.get(runtime.id) === runtime ? runtime : undefined;
         if (!fresh || fresh.desiredSignal !== signal || fresh.currentSignal === signal) {
           return;
         }
@@ -225,7 +275,10 @@ export class SharedPowerGroupManager {
             });
           }
         }
-        const active = this.groups.get(runtime.id);
+        const active = this.groups.get(runtime.id) === runtime ? runtime : undefined;
+        if (!active && allSucceeded) {
+          runtime.currentSignal = signal;
+        }
         // Only mark the group as switched when every action succeeded. Latching
         // currentSignal after a failed crelay call would leave a physically energized
         // relay looking off, and the desired/current guards would never retry it (#293).

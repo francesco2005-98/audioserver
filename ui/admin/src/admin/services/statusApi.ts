@@ -8,6 +8,6 @@ export async function fetchStatus(signal?: AbortSignal): Promise<StatusResponse>
   return requestJson(`${API_BASE}/info`, {
     signal,
     includeBodyInError: false,
-    errorMessage: (res) => `Failed to fetch status (${res.status})`,
+    errorMessage: 'Failed to fetch status',
   });
 }

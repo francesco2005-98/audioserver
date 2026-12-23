@@ -1,6 +1,6 @@
 import type { ContentFolder, ContentFolderItem, ContentServiceAccount, PlaylistEntry } from '@/ports/ContentTypes';
 import { DEFAULT_MIN_SEARCH_LIMIT } from '@/adapters/content/utils/searchLimits';
-import { estimatedPage } from '@/adapters/content/folderPage';
+import { estimatedPage, knownPage, slicedPage } from '@/adapters/content/folderPage';
 import {
   SoundCloudClient,
   type SoundCloudCollection,
@@ -84,7 +84,7 @@ export class SoundCloudProvider implements ContentProvider {
     const pageLimit = limit || 50;
     switch (normalized.type) {
       case 'root':
-        return this.buildRootFolder(offset);
+        return this.buildRootFolder(offset, pageLimit);
       case 'trending':
         return this.buildFolder(folderId, 'Trending', await this.fetchCharts('trending', pageLimit, offset), offset, pageLimit);
       case 'top':
@@ -94,7 +94,7 @@ export class SoundCloudProvider implements ContentProvider {
       case 'playlists':
         return this.buildFolder(folderId, 'Your Playlists', await this.fetchUserPlaylists(pageLimit, offset), offset, pageLimit);
       case 'playlistItem':
-        return this.buildFolder(folderId, 'Playlist', await this.fetchPlaylistTracks(normalized.id, pageLimit, offset), offset, pageLimit);
+        return this.buildPlaylistFolder(folderId, normalized.id, pageLimit, offset);
       case 'artistItem':
         return this.buildFolder(folderId, 'Artist', await this.fetchArtistTracks(normalized.id, pageLimit, offset), offset, pageLimit);
       default:
@@ -202,7 +202,7 @@ export class SoundCloudProvider implements ContentProvider {
     return tracks;
   }
 
-  private async fetchCharts(kind: 'trending' | 'top', limit: number, offset: number): Promise<ContentFolderItem[]> {
+  private async fetchCharts(kind: 'trending' | 'top', limit: number, offset: number): Promise<ContentFolderItem[] | null> {
     const chartType = kind === 'top' ? 'top' : 'trending';
     const data = await this.client.apiGet<SoundCloudCollection<{ track?: SoundCloudTrack }>>('/charts', {
       kind: chartType,
@@ -210,8 +210,11 @@ export class SoundCloudProvider implements ContentProvider {
       limit,
       offset,
     });
+    if (!data) {
+      return null;
+    }
     const tracks: ContentFolderItem[] = [];
-    for (const entry of data?.collection ?? []) {
+    for (const entry of data.collection ?? []) {
       const track = entry?.track;
       if (track?.id) {
         tracks.push(mapTrack(this.audiopathPrefix, track));
@@ -220,20 +223,23 @@ export class SoundCloudProvider implements ContentProvider {
     return tracks;
   }
 
-  private async fetchLikes(limit: number, offset: number): Promise<ContentFolderItem[]> {
+  private async fetchLikes(limit: number, offset: number): Promise<ContentFolderItem[] | null> {
     if (!this.hasToken) {
       return [];
     }
     const userId = await this.resolveUserId();
     if (!userId) {
-      return [];
+      return null;
     }
     const data = await this.client.apiGet<SoundCloudCollection<{ track?: SoundCloudTrack }>>(
       `/users/${encodeURIComponent(userId)}/track_likes`,
       { limit, offset },
     );
+    if (!data) {
+      return null;
+    }
     const tracks: ContentFolderItem[] = [];
-    for (const entry of data?.collection ?? []) {
+    for (const entry of data.collection ?? []) {
       const track = entry?.track;
       if (track?.id) {
         tracks.push(mapTrack(this.audiopathPrefix, track));
@@ -242,19 +248,22 @@ export class SoundCloudProvider implements ContentProvider {
     return tracks;
   }
 
-  private async fetchUserPlaylists(limit: number, offset: number): Promise<ContentFolderItem[]> {
+  private async fetchUserPlaylists(limit: number, offset: number): Promise<ContentFolderItem[] | null> {
     if (!this.hasToken) {
       return [];
     }
     const userId = await this.resolveUserId();
     if (!userId) {
-      return [];
+      return null;
     }
+    // Two upstream lists make up one folder, so an offset into the folder is not an offset
+    // into either of them: read both from the top and cut the page from the merged list.
+    const window = { limit: offset + limit, offset: 0 };
     const byId = new Map<number, SoundCloudPlaylist>();
     // Playlists the user created themselves.
     const own = await this.client.apiGet<SoundCloudCollection<SoundCloudPlaylist>>(
       `/users/${encodeURIComponent(userId)}/playlists`,
-      { limit, offset },
+      window,
     );
     for (const p of own?.collection ?? []) {
       if (p?.id) {
@@ -265,8 +274,11 @@ export class SoundCloudProvider implements ContentProvider {
     // under the library; /users/{id}/playlists only returns self-authored ones.
     const library = await this.client.apiGet<SoundCloudCollection<{ type?: string; playlist?: SoundCloudPlaylist }>>(
       '/me/library/all',
-      { limit, offset },
+      window,
     );
+    if (!own && !library) {
+      return null;
+    }
     for (const entry of library?.collection ?? []) {
       // Keep real playlist/album entries (type contains "playlist"); skip the
       // system "user"-kind rows that carry no playable playlist.
@@ -275,12 +287,20 @@ export class SoundCloudProvider implements ContentProvider {
         byId.set(playlist.id, playlist);
       }
     }
-    return [...byId.values()].map((p) => mapPlaylist(this.audiopathPrefix, p));
+    return [...byId.values()].slice(offset, offset + limit).map((p) => mapPlaylist(this.audiopathPrefix, p));
   }
 
-  private async fetchPlaylistTracks(playlistId: string, limit: number, offset: number): Promise<ContentFolderItem[]> {
+  private async buildPlaylistFolder(
+    folderId: string,
+    playlistId: string,
+    limit: number,
+    offset: number,
+  ): Promise<ContentFolder | null> {
     const playlist = await this.client.apiGet<SoundCloudPlaylist>(`/playlists/${encodeURIComponent(playlistId)}`);
-    const raw = playlist?.tracks ?? [];
+    if (!playlist) {
+      return null;
+    }
+    const raw = playlist.tracks ?? [];
     const page = raw.slice(offset, offset + limit);
     const tracks: ContentFolderItem[] = [];
     for (const item of page) {
@@ -294,15 +314,29 @@ export class SoundCloudProvider implements ContentProvider {
         }
       }
     }
-    return tracks;
+    // The playlist lists every entry, so its size is known. Going by the page length would call
+    // the playlist finished at the first page holding a track that has since been removed.
+    return knownPage(
+      {
+        id: folderId,
+        name: playlist.title?.trim() || 'Playlist',
+        service: 'soundcloud',
+        start: offset,
+        items: tracks,
+      },
+      raw.length,
+    );
   }
 
-  private async fetchArtistTracks(artistId: string, limit: number, offset: number): Promise<ContentFolderItem[]> {
+  private async fetchArtistTracks(artistId: string, limit: number, offset: number): Promise<ContentFolderItem[] | null> {
     const data = await this.client.apiGet<SoundCloudCollection<SoundCloudTrack>>(
       `/users/${encodeURIComponent(artistId)}/tracks`,
       { limit, offset },
     );
-    return (data?.collection ?? []).filter((t) => t?.id).map((t) => mapTrack(this.audiopathPrefix, t));
+    if (!data) {
+      return null;
+    }
+    return (data.collection ?? []).filter((t) => t?.id).map((t) => mapTrack(this.audiopathPrefix, t));
   }
 
   private cachedUserId: string | null = null;
@@ -337,18 +371,15 @@ export class SoundCloudProvider implements ContentProvider {
     { keyword: 'likes', name: 'Your Likes', requiresToken: true },
   ];
 
-  private buildRootFolder(offset: number): ContentFolder {
+  private buildRootFolder(offset: number, limit: number): ContentFolder {
     const items = SoundCloudProvider.ROOT_SECTIONS.filter(
       (section) => !section.requiresToken || this.hasToken,
     ).map((section) => this.folderLink(section.keyword, section.name));
-    return {
-      id: 'root',
-      name: this.displayLabel,
-      service: 'soundcloud',
-      start: offset,
-      totalitems: items.length,
+    return slicedPage(
+      { id: 'root', name: this.displayLabel, service: 'soundcloud', start: offset },
       items,
-    };
+      limit,
+    );
   }
 
   /**
@@ -361,10 +392,14 @@ export class SoundCloudProvider implements ContentProvider {
   private buildFolder(
     folderId: string,
     name: string,
-    items: ContentFolderItem[],
+    items: ContentFolderItem[] | null,
     offset: number,
     limit: number,
-  ): ContentFolder {
+  ): ContentFolder | null {
+    // Unreadable is not empty: an empty folder would be cached over the last good listing.
+    if (!items) {
+      return null;
+    }
     return estimatedPage({ id: folderId, name, service: 'soundcloud', start: offset, items }, limit);
   }
 

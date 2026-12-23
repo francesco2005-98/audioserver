@@ -33,6 +33,8 @@ type Entry = SoloistPairingState & {
   cancelled?: boolean;
   /** When the attempt finished, for the TTL above. */
   settledAt?: number;
+  /** Resolves once the attempt holds nothing any more: no process, and no hands on the directory. */
+  finished?: Promise<void>;
 };
 
 const pairingByAccount = new Map<string, Entry>();
@@ -46,7 +48,7 @@ export function pairingSnapshot(accountId: string): SoloistPairingState | null {
     pairingByAccount.delete(accountId);
     return null;
   }
-  const { handle: _handle, cancelled: _cancelled, settledAt: _settledAt, ...state } = entry;
+  const { handle: _handle, cancelled: _cancelled, settledAt: _settledAt, finished: _finished, ...state } = entry;
   return state;
 }
 
@@ -98,6 +100,10 @@ export async function startAccountPairing(params: {
     deviceName,
     expiresAt: Date.now() + timeoutMs,
   };
+  let finish = (): void => undefined;
+  entry.finished = new Promise((resolve) => {
+    finish = resolve;
+  });
   pairingByAccount.set(accountId, entry);
   log.info('soloist account pairing started', { accountId, deviceName, timeoutMs });
 
@@ -108,9 +114,18 @@ export async function startAccountPairing(params: {
     log.warn('soloist may announce a container address instead of the LAN', { accountId });
   }
 
+  // Both attempts sign in to the same directory, and the last thing an attempt does is throw that
+  // directory away — which, a moment later, would be this one's.
+  await existing?.finished;
   // A directory left behind by an attempt nobody finished has a device identity of its own and a
   // lock that may still be held; the next attempt starts from nothing.
   await fsp.rm(path.dirname(store.data), { recursive: true, force: true }).catch(() => undefined);
+  if (entry.cancelled) {
+    // Called off before there was a process to stop. Starting one now would leave a device in the
+    // app that nobody is waiting behind and nothing would ever take down.
+    finish();
+    return pairingSnapshot(accountId) ?? { state: 'idle' };
+  }
   // This server already listens on UDP 5353 for its own discovery, with the
   // socket shared. Probing that port exclusively reports it taken and would
   // refuse a pairing Soloist can still announce. Soloist itself says when the
@@ -151,7 +166,7 @@ export async function startAccountPairing(params: {
   }, timeoutMs);
   giveUp.unref?.();
 
-  void handle.done.then(async (code) => {
+  const conclude = async (code: number | null): Promise<void> => {
     clearTimeout(giveUp);
     if (mdnsTimer) clearTimeout(mdnsTimer);
     entry.handle = undefined;
@@ -199,7 +214,18 @@ export async function startAccountPairing(params: {
     settle(entry, 'failed');
     entry.error = handle.fault() ?? (code === null ? 'not_started' : 'no_session');
     log.warn('soloist account pairing produced no session', { accountId, code, error: entry.error });
-  });
+  };
+  void handle.done
+    .then(conclude)
+    .catch((error) => {
+      settle(entry, 'failed');
+      entry.error = 'no_session';
+      log.warn('soloist account pairing could not be concluded', {
+        accountId,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    })
+    .finally(finish);
 
   return pairingSnapshot(accountId) as SoloistPairingState;
 }
@@ -241,4 +267,13 @@ export function cancelAccountPairing(accountId: string): void {
   entry.handle = undefined;
   settle(entry, 'idle');
   log.info('soloist account pairing cancelled', { accountId });
+}
+
+/** Take every device down that is still waiting to be picked. Nothing else would when we stop. */
+export async function cancelAllPairings(): Promise<void> {
+  const leaving = [...pairingByAccount.values()].map((entry) => entry.finished);
+  for (const accountId of pairingByAccount.keys()) {
+    cancelAccountPairing(accountId);
+  }
+  await Promise.all(leaving);
 }
