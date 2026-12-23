@@ -50,6 +50,16 @@ export async function requestJson<T>(url: string, options: RequestOptions = {}):
   return (await res.json()) as T;
 }
 
+/** For a download. The body is only read as text when it is an error. */
+export async function requestBlob(url: string, options: RequestOptions = {}): Promise<Blob> {
+  const { errorMessage, includeBodyInError, suppressAuthReset, ...init } = options;
+  const res = await fetch(url, mergeAuth(init));
+  if (!res.ok) {
+    await handleError(res, errorMessage, includeBodyInError, suppressAuthReset);
+  }
+  return res.blob();
+}
+
 export async function requestOk(url: string, options: RequestOptions = {}): Promise<void> {
   const { errorMessage, includeBodyInError, suppressAuthReset, ...init } = options;
   const res = await fetch(url, mergeAuth(init));

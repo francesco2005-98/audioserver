@@ -15,6 +15,11 @@ import { WebdavServer } from '@/adapters/webdav/webdavServer';
 import { SsdpAdvertiser } from '@audioserver/node-upnp';
 import { DlnaInputService } from '@/adapters/inputs/dlna/dlnaInputService';
 import { BluetoothInputService } from '@/adapters/inputs/bluetooth/bluetoothInputService';
+import { BackupService } from '@/application/backup/backupService';
+import { readAlertFile } from '@/application/alerts/alertFileManager';
+import { resetKeyCache } from '@/application/auth/secretStore';
+import { isUsableStorage } from '@/adapters/content/storage/storageManager';
+import { SceneStore } from '@/application/scenes/sceneStore';
 import { CustomRadioStore } from '@/adapters/content/providers/customRadioStore';
 import { SpotifyServiceManagerProvider } from '@/adapters/content/providers/spotifyServiceManager';
 import { createStreamProviders } from '@/runtime/streamProviders';
@@ -73,7 +78,7 @@ import { AudioserverCoreMdnsService } from '@/adapters/discovery/audioserverCore
 import { AudioserverCorePeerRegistry } from '@/adapters/discovery/audioserverCorePeerRegistry';
 import { SnapcastMdnsService } from '@/adapters/outputs/snapcast/snapcastMdnsService';
 import { SendspinServerAdvertiser } from '@/adapters/outputs/sendspin/sendspinServerAdvertiser';
-import { loadSendspinIdentity } from '@/adapters/outputs/sendspin/sendspinIdentity';
+import { loadSendspinIdentity, resetSendspinIdentityCache } from '@/adapters/outputs/sendspin/sendspinIdentity';
 import { sendspinCore } from '@audioserver/node-sendspin';
 import type { MdnsLifecycleService } from '@/adapters/discovery/mdnsLifecycle';
 import { createAirplayGroupController } from '@/application/outputs/airplayGroupController';
@@ -248,6 +253,7 @@ export function createRuntime(): Runtime {
     }),
   );
   const customRadioStore = new CustomRadioStore();
+  const sceneStore = new SceneStore();
   const spotifyManagerProvider = new SpotifyServiceManagerProvider(configPort);
   const spotifyDeviceRegistry = new SpotifyDeviceRegistry();
   let outputHandlers: OutputHandlers | null = null;
@@ -349,6 +355,21 @@ export function createRuntime(): Runtime {
     configPort,
     spotifyManagerProvider,
     customRadioStore,
+  });
+  const backupService = new BackupService({
+    getConfig: () => configPort.getConfig(),
+    serverVersion: readBuildVersion(),
+    alertFiles: alertFilesPort,
+    readAlertFile,
+    exportPlaylists: () => contentManager.exportLocalPlaylists(),
+    replacePlaylists: (playlists) => contentManager.replaceLocalPlaylists(playlists),
+    isUsableStorage,
+    onFilesReplaced: () => {
+      resetKeyCache();
+      resetSendspinIdentityCache();
+      customRadioStore.reload();
+      sceneStore.reload();
+    },
   });
   /*
    * Prepared waveforms, over the library's own sidecar table.
@@ -530,6 +551,8 @@ export function createRuntime(): Runtime {
   }
 
   async function startServices(): Promise<void> {
+    // Before anything is read: a restored backup replaces the files the rest of this starts from.
+    await backupService.applyStagedFiles();
     const storedConfig = await configPort.load();
     // The zone the Miniserver sent outranks TZ from the container, which is only a default.
     const timezone = applyTimezone(storedConfig.system?.audioserver?.timezone);
@@ -563,6 +586,13 @@ export function createRuntime(): Runtime {
 
     await zoneManager.initialize();
     await contentManager.reinitialize();
+    if (await backupService.applyStagedContent()) {
+      // Mounts the restored network shares and finds their music.
+      void contentManager.rescanLibrary().catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        log.warn('library scan after the restore failed', { message });
+      });
+    }
     // After the zones exist: every idle zone comes up showing its first room favourite, stopped,
     // the way a real Audioserver does. See FavoritesManager.primeZones.
     await favoritesManager.primeZones();
@@ -788,6 +818,8 @@ export function createRuntime(): Runtime {
       // Attached at runtime via setLoxoneProcessor (enableLoxone), so starts null.
       loxoneProcessor: null,
       connectionRegistry,
+      sceneStore,
+      backup: backupService,
       apiEventHub,
       resolveOutputDevice,
       resolveOutputProtocol,

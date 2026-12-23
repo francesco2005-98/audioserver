@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { ComponentLogger } from '@/shared/logging/logger';
+import { isImportableConfig } from '@/application/config/importableConfig';
 import type { ConfigPort } from '@/ports/ConfigPort';
 import type { ContentManager } from '@/adapters/content/contentManager';
 import type { LoxoneWsNotifier } from '@/adapters/loxone/ws/notifier';
@@ -789,28 +790,6 @@ async function handleImport(
 }
 
 // ---- Helpers ----
-
-/** Sections of the wrong shape would be saved and then break every start that reads them. */
-function isImportableConfig(body: unknown): body is Partial<AudioServerConfig> {
-  if (!body || typeof body !== 'object' || Array.isArray(body)) {
-    return false;
-  }
-  const config = body as Record<string, unknown>;
-  const isObject = (value: unknown): boolean =>
-    Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-  if (config.zones !== undefined && !(Array.isArray(config.zones) && config.zones.every(isObject))) {
-    return false;
-  }
-  if (config.system !== undefined) {
-    const system = config.system as Record<string, unknown> | null;
-    if (!isObject(system) || !isObject(system?.audioserver)) {
-      return false;
-    }
-  }
-  return ['content', 'inputs', 'groups', 'rawAudioConfig'].every(
-    (key) => config[key] === undefined || isObject(config[key]),
-  );
-}
 
 async function reloadZones(deps: ConfigHandlerDeps, zoneIds?: number[]): Promise<void> {
   const cfg = deps.configPort.getConfig();

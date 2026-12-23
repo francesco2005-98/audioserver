@@ -133,7 +133,7 @@ export function decryptSecret(stored: string): string | null {
   }
 }
 
-/** Test seam: forget the cached key so the next call reloads it. */
+/** Forget the cached key so the next call reloads it: a restored backup brings its own. */
 export function resetKeyCache(): void {
   cachedKey = null;
 }

@@ -363,6 +363,7 @@ data: {"type":"queue.changed","id":3,"size":12}
 data: {"type":"favorites.changed","id":3,"count":4}
 
 data: {"type":"recents.changed","id":3}
+data: {"type":"scenes.changed","count":4}
 ```
 
 `zone.changed` always carries the **complete zone**, never a patch — you never need to
@@ -666,6 +667,12 @@ DELETE /api/v1/zones/{id}/recents                                clear the histo
 
 PUT    /api/v1/zones/{id}/group      {"members": [7, 9]}   group these behind this zone
 PUT    /api/v1/zones/{id}/group      {"members": []}       ungroup
+
+GET    /api/v1/scenes                                      →  { "scenes": [ … ] }
+POST   /api/v1/scenes                {"name": "…", "uri": "…", "rooms": [ … ]}   save
+PATCH  /api/v1/scenes/{id}           {"name": "…"}         rename
+DELETE /api/v1/scenes/{id}                                 remove
+POST   /api/v1/scenes/{id}/play                            start it
 ```
 
 `powerState.power` is the current physical amplifier/player power. `powerState.target` is the
@@ -1099,6 +1106,41 @@ by themselves.
 
 A `422` means the alerts layer refused it — most often no text-to-speech provider is set up
 — with `error` naming the reason. A `2xx` means it started, not that you heard it.
+
+### Scenes
+
+A scene is what played, in which rooms, at which volumes. The server keeps them, so one saved
+on a phone can be started from a wall switch:
+
+```bash
+curl http://server:7090/api/v1/scenes                          # find the id
+curl -X POST http://server:7090/api/v1/scenes/{id}/play        # start it
+```
+
+In Loxone Config that is a virtual output with the address `http://server:7090`, and below it an
+output command with the path `/api/v1/scenes/{id}/play` and the HTTP method `POST`.
+
+```json
+{
+  "name": "Dinner",
+  "what": "So What — Miles Davis",
+  "uri": "b1.t.…",
+  "coverUrl": "http://…",
+  "rooms": [
+    { "id": 3, "name": "Kitchen", "volume": 35 },
+    { "id": 7, "name": "Living room", "volume": 20 }
+  ]
+}
+```
+
+`uri` is a `source.id` or a stream URL, the same as for `play`. The first room leads and the
+others play along. `what` and `coverUrl` are only there to show and may be left out. You may
+send an `id` of your own (8–64 letters, digits and `-`): sending the same one again stores
+nothing new, which makes a retry safe.
+
+Playing a scene groups the rooms, sets the volumes and then starts the music. A room that no
+longer exists or cannot join is skipped and named in `rejected`; only a missing leading room is
+an error (`404 zone-not-found`). `scenes.changed` announces every change to the list.
 
 ### Favourites, recents and groups
 

@@ -346,3 +346,17 @@
   line-height: 1.5;
   color: var(--text-muted);
 }
+
+/* ---- Accounts ---- */
+.access-users {
+  margin-top: 24px;
+}
+.access-users .setup-row__label {
+  overflow-wrap: anywhere;
+}
+.access-users__error {
+  margin: 0;
+  color: var(--danger);
+  font-size: var(--fs-sm);
+  line-height: 1.45;
+}

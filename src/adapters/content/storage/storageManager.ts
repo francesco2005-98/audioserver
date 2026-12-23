@@ -114,6 +114,19 @@ function assertMountable(cfg: StorageConfig): void {
   }
 }
 
+/** Whether a stored share from elsewhere, such as a backup, is one this server would have added. */
+export function isUsableStorage(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || !isValidStorageId((value as StorageConfig).id)) {
+    return false;
+  }
+  try {
+    assertMountable(value as StorageConfig);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Where the login is handed to mount.cifs. Never inside the music folder. */
 function credentialsPathFor(id: string): string {
   return path.join(CREDENTIALS_DIR, `${id}.cifs`);

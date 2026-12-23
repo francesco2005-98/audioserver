@@ -455,13 +455,20 @@ export interface ApiRecentsChangedEvent {
   id: number;
 }
 
+/** The scenes changed. They belong to the server, not to a zone; read them again. */
+export interface ApiScenesChangedEvent {
+  type: 'scenes.changed';
+  count: number;
+}
+
 export type ApiEvent =
   | ApiZoneChangedEvent
   | ApiZoneProgressEvent
   | ApiServerSnapshotEvent
   | ApiQueueChangedEvent
   | ApiFavoritesChangedEvent
-  | ApiRecentsChangedEvent;
+  | ApiRecentsChangedEvent
+  | ApiScenesChangedEvent;
 
 /**
  * A zone's 10-band equalizer, in dB per ISO band.

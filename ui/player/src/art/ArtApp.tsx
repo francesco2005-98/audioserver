@@ -710,7 +710,11 @@ export function ArtApp() {
                         const who = leaderOf(zone, zones);
                         if (!who) return;
                         const name = window.prompt('Name this moment', who.track?.title || who.source?.name || '');
-                        if (name?.trim()) save(who, zones, name.trim());
+                        if (name?.trim()) {
+                          void save(who, zones, name.trim()).catch(() =>
+                            setDropSaid('that moment could not be saved'),
+                          );
+                        }
                       }
                     : undefined
                 }

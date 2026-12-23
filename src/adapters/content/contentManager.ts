@@ -3,6 +3,7 @@ import {
   parseProviderAllowlist,
 } from '@/adapters/content/browsableServices';
 import { resizeTuneInCoverUrl, COVER_ART_NOW_PLAYING_SIZE } from '@/shared/coverArt';
+import type { PlaylistBackup } from '@/ports/BackupPort';
 import type { ConfigPort } from '@/ports/ConfigPort';
 import type {
   BrowsableService,
@@ -402,6 +403,15 @@ export class ContentManager {
     const items = await this.library.listPlaylists(offset, limit);
     const total = this.library.getPlaylistCount();
     return { items, total };
+  }
+
+  public exportLocalPlaylists(): PlaylistBackup[] {
+    return this.library.exportPlaylists();
+  }
+
+  public replaceLocalPlaylists(playlists: PlaylistBackup[]): void {
+    this.cache.clearAll();
+    this.library.replacePlaylists(playlists);
   }
 
   public createLocalPlaylist(name: string): PlaylistEntry {

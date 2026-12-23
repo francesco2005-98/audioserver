@@ -522,35 +522,6 @@
   color: var(--text-muted);
 }
 
-.audioserver-empty__cmd {
-  margin: 20px auto 0;
-  max-width: 60ch;
-}
-
-/* ---- The install command ---- */
-
-/* Wrapping rather than scrolling: it is read once and pasted into a terminal on another machine, so
-   all of it has to be visible at once. */
-.audioserver-install {
-  display: block;
-  padding: 11px 13px;
-  border: 1px solid var(--border-soft);
-  border-radius: var(--radius-sm);
-  background: color-mix(in srgb, var(--shade) 28%, transparent);
-  font-family: var(--font-mono);
-  font-size: var(--fs-xs);
-  line-height: 1.6;
-  color: var(--text-muted);
-  overflow-wrap: anywhere;
-  text-align: left;
-}
-
-.audioserver-install__row {
-  display: flex;
-  justify-content: center;
-  margin-top: 12px;
-}
-
 /* ---- Dialog ---- */
 
 .audioserver-modal-backdrop {

@@ -63,7 +63,7 @@ export function loadSendspinIdentity(): Identity {
   return identity;
 }
 
-/** Drop the cache, for tests. */
+/** Drop the cache: for tests, and because a restored backup brings its own identity. */
 export function resetSendspinIdentityCache(): void {
   cached = null;
 }
