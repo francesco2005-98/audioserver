@@ -136,6 +136,8 @@ export class SoloistTrackRun {
     seekPositionMs: number;
     env: Record<string, string>;
     onEnd: (end: TrackRunEnd) => void;
+    /** Gives up on a start nobody is waiting for any more; the store is free once this resolves. */
+    signal?: AbortSignal;
   }): Promise<TrackRunStart> {
     const { zoneId, uri, accountId, apiKey, deviceName, seekPositionMs } = params;
     if (!accountId) {
@@ -157,6 +159,10 @@ export class SoloistTrackRun {
       return { ok: false, failure: 'no_port' };
     }
 
+    if (params.signal?.aborted) {
+      return { ok: false, failure: 'no_start' };
+    }
+
     const handle = startSingleTrack({
       zoneId,
       store,
@@ -167,6 +173,14 @@ export class SoloistTrackRun {
     });
 
     const ws = new SoloistWsClient(zoneId, wsPort);
+    // Everything below waits on the control channel. A process that has gone will not answer it, so
+    // closing it here is what keeps a refused store from costing the room half a minute.
+    void handle.done.then(() => ws.close());
+    const abort = (): void => {
+      handle.stop();
+      ws.close();
+    };
+    params.signal?.addEventListener('abort', abort, { once: true });
     /**
      * Give up on this run, and do not leave its store locked behind.
      *
@@ -179,9 +193,9 @@ export class SoloistTrackRun {
      * start otherwise.
      */
     const fail = async (failure: TrackRunFailure): Promise<TrackRunStart> => {
+      params.signal?.removeEventListener('abort', abort);
       handle.stop();
       ws.close();
-      const fault = handle.fault();
       await Promise.race([
         handle.done,
         new Promise((resolve) => {
@@ -189,6 +203,8 @@ export class SoloistTrackRun {
           timer.unref?.();
         }),
       ]);
+      // After the wait, because what the engine says about it comes with its last output.
+      const fault = handle.fault();
       return {
         ok: false,
         failure: fault === 'unpaired' ? 'no_session' : (fault ?? failure),
@@ -220,6 +236,7 @@ export class SoloistTrackRun {
 
     // Only now is what the engine renders this track's audio, so only now does anything listen to
     // what it reports.
+    params.signal?.removeEventListener('abort', abort);
     run.watch();
     log.info('soloist is playing a track for this zone', { zoneId, uri, accountId });
     return { ok: true, run };
@@ -292,6 +309,7 @@ export class SoloistTrackRun {
         }
         settled = true;
         this.ws.off('event', onEvent);
+        this.ws.off('closed', onExit);
         clearTimeout(timer);
         resolve(ok);
       };
@@ -320,7 +338,7 @@ export class SoloistTrackRun {
       // A run that exits before it plays has failed, whatever its exit code says; waiting out the
       // whole budget for a process that is already gone helps nobody.
       const onExit = (): void => finish(false);
-      void this.handle.done.then(onExit, () => undefined);
+      this.ws.once('closed', onExit);
       const timer = setTimeout(() => finish(false), START_TIMEOUT_MS);
       this.ws.on('event', onEvent);
     });
@@ -370,8 +388,11 @@ export class SoloistTrackRun {
       const finish = (ok: boolean): void => {
         clearTimeout(timer);
         this.ws.off('event', onEvent);
+        this.ws.off('closed', onClosed);
         resolve(ok);
       };
+      const onClosed = (): void => finish(false);
+      this.ws.once('closed', onClosed);
       const onEvent = (event: SoloistStateEvent): void => {
         this.readActions(event);
         if (this.seekAllowed) {
@@ -388,8 +409,11 @@ export class SoloistTrackRun {
       const finish = (ok: boolean): void => {
         clearTimeout(timer);
         this.ws.off('event', onEvent);
+        this.ws.off('closed', onClosed);
         resolve(ok);
       };
+      const onClosed = (): void => finish(false);
+      this.ws.once('closed', onClosed);
       const onEvent = (event: SoloistStateEvent): void => {
         const positionMs = event.position?.position_ms;
         if (typeof positionMs !== 'number') {

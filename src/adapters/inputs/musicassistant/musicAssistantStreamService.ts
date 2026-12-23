@@ -100,7 +100,7 @@ export class MusicAssistantStreamService {
   private streams = new Map<number, StreamEntry>();
   private playerToZone = new Map<string, number>();
   private zonePlayers = new Map<number, string>();
-  private subs = new Map<number, () => void>();
+  private subs = new Map<number, { playerId: string; unsubscribe: () => void }>();
   private queueFetches = new Map<number, number>();
   private keepAliveTimers = new Map<number, NodeJS.Timeout>();
   private playingState = new Map<number, boolean>();
@@ -109,6 +109,8 @@ export class MusicAssistantStreamService {
   private lastMetadataKeys = new Map<number, string[]>();
   private lastStreamStartAt = new Map<number, number>();
   private lastVolume = new Map<number, number>();
+  /** Zones brought to 0 for a mute, which an unmute has to give their level back. */
+  private mutedZones = new Set<number>();
   private lastPauseAt = new Map<number, number>();
   private switchAwayHandlers: {
     onSwitchAway?: (zoneId: number) => void;
@@ -238,6 +240,14 @@ export class MusicAssistantStreamService {
   }
 
   public configureFromConfig(): void {
+    // The callbacks live on the connection that is let go of here. Kept as if they were still
+    // there, no zone would hear another event once a new one is opened.
+    const subscribed = [...this.subs].map(([zoneId, sub]) => ({ zoneId, playerId: sub.playerId }));
+    this.subs.forEach((sub) => sub.unsubscribe());
+    this.subs.clear();
+    // Each of these holds on to its own client and connects it again, closed or not.
+    this.keepAliveTimers.forEach((timer) => clearInterval(timer));
+    this.keepAliveTimers.clear();
     // Clean up previous config if host changes.
     if (this.api) {
       this.api.release();
@@ -268,6 +278,7 @@ export class MusicAssistantStreamService {
       this.registerAll = bridge.registerAll !== false;
       this.mode = bridge.mode === 'sink' ? 'sink' : 'source';
       this.api = MusicAssistantApi.acquire(this.host, this.port, this.apiKey);
+      subscribed.forEach(({ zoneId, playerId }) => this.ensureSubscription(zoneId, playerId));
     } catch {
       this.host = null;
     }
@@ -392,7 +403,11 @@ export class MusicAssistantStreamService {
         entry.maPlayerId = undefined;
         const maPlayerId = await this.resolveMaPlayerId(zoneId);
         // Subscribe under MA's real player id so we receive events for this player.
-        this.ensureSubscription(zoneId, maPlayerId);
+        // Without a match this is only our own name for it, no reason to give up a subscription
+        // that was made when there was one.
+        if (entry.maPlayerId || !this.subs.has(zoneId)) {
+          this.ensureSubscription(zoneId, maPlayerId);
+        }
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -822,18 +837,20 @@ export class MusicAssistantStreamService {
   }
 
   private removeSubscription(zoneId: number): void {
-    const unsub = this.subs.get(zoneId);
-    if (unsub) {
-      unsub();
+    const sub = this.subs.get(zoneId);
+    if (sub) {
+      sub.unsubscribe();
       this.subs.delete(zoneId);
     }
     this.zonePlayers.delete(zoneId);
   }
 
   private ensureSubscription(zoneId: number, playerId: string): void {
-    if (!this.api || this.subs.has(zoneId)) {
+    const existing = this.subs.get(zoneId);
+    if (!this.api || existing?.playerId === playerId) {
       return;
     }
+    existing?.unsubscribe();
     const unsubBuiltin = this.api.subscribe(
       'BUILTIN_PLAYER',
       (evt) => this.handleBuiltinEvent(zoneId, playerId, evt),
@@ -858,13 +875,13 @@ export class MusicAssistantStreamService {
       },
       '*',
     );
-    const unsub = () => {
+    const unsubscribe = () => {
       unsubBuiltin();
       unsubPlayer();
       unsubQueue();
       unsubQueueAdded();
     };
-    this.subs.set(zoneId, unsub);
+    this.subs.set(zoneId, { playerId, unsubscribe });
   }
 
   private handleBuiltinEvent(zoneId: number, playerId: string, evt: Record<string, any>): void {
@@ -1431,13 +1448,18 @@ export class MusicAssistantStreamService {
     }
     if (volume !== null) {
       this.lastVolume.set(zoneId, volume);
+      this.mutedZones.delete(zoneId);
       this.inputHandlers?.updateVolume?.(zoneId, volume);
     } else if (effectiveVolume !== null) {
       this.lastVolume.set(zoneId, effectiveVolume);
+      this.mutedZones.delete(zoneId);
       this.inputHandlers?.updateVolume?.(zoneId, effectiveVolume);
     } else if (muted === true && this.lastVolume.has(zoneId)) {
       // Fallback: treat mute as volume 0 when explicit level is missing.
+      this.mutedZones.add(zoneId);
       this.inputHandlers?.updateVolume?.(zoneId, 0);
+    } else if (muted === false && this.mutedZones.delete(zoneId)) {
+      this.inputHandlers?.updateVolume?.(zoneId, this.lastVolume.get(zoneId) ?? 0);
     }
     if (cmd === 'pause' || cmd === 'stop') {
       this.playingState.set(zoneId, false);

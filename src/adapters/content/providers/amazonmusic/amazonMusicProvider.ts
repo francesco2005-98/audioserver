@@ -84,8 +84,8 @@ export class AmazonMusicProvider implements ContentProvider {
   }
 
   public async getPlaylists(offset: number, limit: number): Promise<PlaylistEntry[]> {
-    const items = await this.libraryPlaylists('owned', offset, limit);
-    return items.map((item) => ({
+    const page = await this.libraryPlaylists('owned', offset, limit);
+    return (page?.items ?? []).map((item) => ({
       id: item.id,
       name: item.name,
       // The library listing does not count tracks; a playlist's own page does.
@@ -118,13 +118,16 @@ export class AmazonMusicProvider implements ContentProvider {
       case 'owned':
       case 'followed': {
         // These page upstream, so the slice is already the page.
-        const items = await this.libraryPlaylists(folder.type, offset, pageSize);
+        const listing = await this.libraryPlaylists(folder.type, offset, pageSize);
+        // Unreadable is not empty: an empty folder would be cached over the last good listing.
+        if (!listing) return null;
+        const { items, more } = listing;
         return {
           id: folderId,
           name: folder.type === 'owned' ? 'My Playlists' : 'Followed Playlists',
           service: 'amazonmusic',
           start: offset,
-          totalitems: offset + items.length + (items.length >= pageSize ? 1 : 0),
+          totalitems: offset + items.length + (more ? 1 : 0),
           totalKnown: false,
           items,
         };
@@ -133,7 +136,7 @@ export class AmazonMusicProvider implements ContentProvider {
       case 'playlist':
       case 'artist': {
         const container = await this.container(folder.type, folder.id);
-        if (!container) return page(folder.type === 'album' ? 'Album' : folder.type === 'artist' ? 'Artist' : 'Playlist', []);
+        if (!container) return null;
         return page(container.name, container.items, { coverurl: container.cover, artist: container.artist });
       }
       default:
@@ -234,17 +237,22 @@ export class AmazonMusicProvider implements ContentProvider {
     return { type: 'unknown' };
   }
 
-  private async libraryPlaylists(which: 'owned' | 'followed', offset: number, limit: number): Promise<ContentFolderItem[]> {
-    if (!this.client) return [];
+  private async libraryPlaylists(which: 'owned' | 'followed', offset: number, limit: number): Promise<{ items: ContentFolderItem[]; more: boolean } | null> {
+    if (!this.client) return { items: [], more: false };
+    const pageSize = Math.min(limit, LIBRARY_PAGE_SIZE);
     try {
       const raw =
         which === 'owned'
-          ? await this.client.ownedPlaylists(offset, Math.min(limit, LIBRARY_PAGE_SIZE))
-          : await this.client.followedPlaylists(offset, Math.min(limit, LIBRARY_PAGE_SIZE));
-      return raw.map((entry) => this.map.playlist(entry)).filter((item): item is ContentFolderItem => item !== null);
+          ? await this.client.ownedPlaylists(offset, pageSize)
+          : await this.client.followedPlaylists(offset, pageSize);
+      return {
+        items: raw.map((entry) => this.map.playlist(entry)).filter((item): item is ContentFolderItem => item !== null),
+        // Judged by what Amazon sent, not by what was asked for or could be shown.
+        more: raw.length >= pageSize,
+      };
     } catch (err) {
       this.warn(`${which} playlists failed`, err);
-      return [];
+      return null;
     }
   }
 

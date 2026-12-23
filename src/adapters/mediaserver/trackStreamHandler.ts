@@ -9,6 +9,7 @@ import { resolvePlaybackSource as resolveDirectSource } from '@/application/play
 import { decodeObjectId } from '@/adapters/mediaserver/objectId';
 import { buildId3v2Tag } from '@audioserver/node-upnp';
 import { AUDIO_DLNA_FEATURES } from '@/adapters/mediaserver/mediaContentProvider';
+import { pipeWithContentLength } from '@/adapters/mediaserver/fixedLengthPipe';
 import type { ContentItemMetadata } from '@/ports/ContentTypes';
 
 /**
@@ -82,6 +83,13 @@ export class TrackStreamHandler {
     if ((req.method ?? 'GET').toUpperCase() === 'HEAD') {
       this.writeStreamHeaders(res, contentLength);
       res.end();
+      return;
+    }
+
+    // Resolving took a few awaits. A renderer that hung up meanwhile has already had its
+    // 'close' event, so the cleanup hooked up below would never run and the engine session
+    // would transcode for nobody.
+    if (res.destroyed || res.writableEnded) {
       return;
     }
 
@@ -165,7 +173,7 @@ export class TrackStreamHandler {
       // Deliver exactly (Content-Length − id3) audio bytes, padding a short tail
       // or truncating an overshoot, so the body matches the advertised length and
       // the client sees a finite, complete track. Backpressure via pause/resume.
-      this.pipeWithContentLength(res, subscriber, audioBytes!);
+      pipeWithContentLength(res, subscriber, audioBytes!);
     } else {
       // No duration to size the track: fall back to a plain chunked stream.
       subscriber.pipe(res);
@@ -190,76 +198,6 @@ export class TrackStreamHandler {
       return null;
     }
     return Math.round((bps / 8) * durationSeconds);
-  }
-
-  /**
-   * Pipe the live transcode into a response that advertised a fixed Content-Length
-   * for the audio portion. The encoder's real byte count rarely equals the
-   * estimate, so we truncate any overshoot and zero-pad a short tail (trailing
-   * zeros after the last MP3 frame are ignored by decoders) to end at exactly the
-   * advertised length. Backpressure is honoured so the engine paces to the client.
-   */
-  private pipeWithContentLength(
-    res: ServerResponse,
-    subscriber: NodeJS.ReadableStream & { destroy?: (error?: Error) => void; pause?: () => void; resume?: () => void },
-    audioLength: number,
-  ): void {
-    let written = 0;
-    let finished = false;
-    const MAX_PAD_BYTES = 2 * 1024 * 1024;
-
-    const finish = () => {
-      if (finished) {
-        return;
-      }
-      finished = true;
-      subscriber.off?.('data', onData);
-      if (res.writableEnded || res.destroyed || !res.writable) {
-        return;
-      }
-      const remaining = audioLength - written;
-      try {
-        if (remaining > 0 && remaining <= MAX_PAD_BYTES) {
-          res.end(Buffer.alloc(remaining));
-        } else {
-          res.end();
-        }
-      } catch {
-        /* socket gone */
-      }
-    };
-
-    const onData = (chunk: Buffer) => {
-      if (finished) {
-        return;
-      }
-      const remaining = audioLength - written;
-      if (remaining <= 0) {
-        subscriber.destroy?.();
-        finish();
-        return;
-      }
-      const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
-      written += slice.length;
-      const ok = res.write(slice);
-      if (written >= audioLength) {
-        subscriber.destroy?.();
-        finish();
-        return;
-      }
-      if (!ok) {
-        subscriber.pause?.();
-      }
-    };
-
-    res.on('drain', () => {
-      if (!finished) {
-        subscriber.resume?.();
-      }
-    });
-    subscriber.on('data', onData);
-    subscriber.on('end', finish);
-    subscriber.on('close', finish);
   }
 
   private async resolveMetadata(audiopath: string): Promise<ContentItemMetadata | null> {

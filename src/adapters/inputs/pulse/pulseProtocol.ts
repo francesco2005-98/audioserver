@@ -379,6 +379,10 @@ export class TagReader {
         return null;
       case 't': {
         const end = this.buffer.indexOf(0, this.offset);
+        if (end === -1) {
+          // Without this the reader would start again at the beginning of the packet, for ever.
+          throw new RangeError('unterminated string in a pulse packet');
+        }
         const value = this.buffer.toString('utf8', this.offset, end);
         this.offset = end + 1;
         return value;

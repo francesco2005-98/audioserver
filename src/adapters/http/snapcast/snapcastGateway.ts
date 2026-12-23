@@ -16,8 +16,4 @@ export class SnapcastGateway {
     // Allow snapclient URIs with or without explicit /snapcast path.
     return this.core.handleUpgrade(request, socket, head);
   }
-
-  public close(): void {
-    this.core.close();
-  }
 }

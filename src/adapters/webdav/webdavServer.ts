@@ -3,6 +3,8 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { createLogger } from '@/shared/logging/logger';
 import type { ConfigPort } from '@/ports/ConfigPort';
 import type { ContentManager } from '@/adapters/content/contentManager';
@@ -24,6 +26,16 @@ const LOCK_TIMEOUT_SECONDS = 3600;
 
 /** Cap on a single uploaded file, mirroring the intent of the upload endpoint's limit. */
 const MAX_PUT_BYTES = 2 * 1024 * 1024 * 1024;
+
+/** Whether `candidate` is `parent` itself or lies below it. */
+function isWithin(parent: string, candidate: string): boolean {
+  return candidate === parent || candidate.startsWith(`${parent}${path.sep}`);
+}
+
+/** A path as a case-insensitive, normalizing filesystem would compare it. */
+function foldName(value: string): string {
+  return value.normalize('NFC').toLowerCase();
+}
 
 export type WebdavServerDeps = {
   configPort: ConfigPort;
@@ -155,7 +167,9 @@ export class WebdavServer {
       return;
     }
 
-    const relative = davRelativePath(pathname);
+    // From the URL as it was sent: the gateway hands over a path it has already decoded, and
+    // decoding that again turns a file called `100%.mp3` into a malformed escape.
+    const relative = davRelativePath((req.url ?? '').split('?')[0] || pathname);
     if (relative === null) {
       this.sendStatus(res, 403);
       return;
@@ -316,10 +330,11 @@ export class WebdavServer {
     const rangeHeader = req.headers.range;
     const match = rangeHeader ? /^bytes=(\d*)-(\d*)$/.exec(rangeHeader) : null;
 
-    if (match) {
-      const start = match[1] ? Number(match[1]) : 0;
-      const end = match[2] ? Number(match[2]) : stat.size - 1;
-      if (Number.isNaN(start) || Number.isNaN(end) || start > end || end >= stat.size) {
+    if (match && (match[1] || match[2])) {
+      // `-500` is the last 500 bytes, and an end beyond the file means its last byte.
+      const start = match[1] ? Number(match[1]) : Math.max(0, stat.size - Number(match[2]));
+      const end = match[1] && match[2] ? Math.min(Number(match[2]), stat.size - 1) : stat.size - 1;
+      if (start > end || start >= stat.size) {
         res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` });
         res.end();
         return;
@@ -334,7 +349,7 @@ export class WebdavServer {
         res.end();
         return;
       }
-      fs.createReadStream(target, { start, end }).pipe(res);
+      await this.sendFile(target, res, { start, end });
       return;
     }
 
@@ -348,7 +363,25 @@ export class WebdavServer {
       res.end();
       return;
     }
-    fs.createReadStream(target).pipe(res);
+    await this.sendFile(target, res);
+  }
+
+  /**
+   * Streams a file out. Not a bare `pipe`: that leaves the read stream without an error handler, so
+   * a file that cannot be opened took the process down, and a client hanging up kept it open.
+   */
+  private async sendFile(
+    target: string,
+    res: ServerResponse,
+    range?: { start: number; end: number },
+  ): Promise<void> {
+    try {
+      await pipeline(fs.createReadStream(target, range), res);
+    } catch (error) {
+      // The headers are out, so the only honest answer left is the cut connection pipeline made.
+      const message = error instanceof Error ? error.message : String(error);
+      this.log.debug('webdav download ended early', { target, message });
+    }
   }
 
   private async handlePut(
@@ -393,36 +426,42 @@ export class WebdavServer {
       return;
     }
 
-    const existed = await this.exists(target);
+    const existing = await fsp.stat(target).catch(() => null);
+    if (existing?.isDirectory()) {
+      // Refused before the upload rather than by the rename after it.
+      this.sendStatus(res, 405);
+      return;
+    }
+    const existed = existing !== null;
+
+    if (Number(req.headers['content-length']) > MAX_PUT_BYTES) {
+      // Said up front, while there is still a connection to say it on.
+      res.writeHead(413, { 'Content-Length': '0', Connection: 'close' });
+      res.end();
+      return;
+    }
 
     // Write to a temp file next to the target, then rename. A half-written file
     // under its real name would otherwise be indexed mid-copy.
-    const tempPath = `${target}.dav-${randomUUID()}.part`;
+    const tempPath = this.stagingPath(target);
     let written = 0;
-    let aborted = false;
+    let tooLarge = false;
 
     try {
-      await new Promise<void>((resolve, reject) => {
-        const stream = fs.createWriteStream(tempPath);
-        req.on('data', (chunk: Buffer) => {
+      const meter = new Transform({
+        transform: (chunk: Buffer, _encoding, done) => {
           written += chunk.length;
-          if (written > MAX_PUT_BYTES) {
-            aborted = true;
-            stream.destroy();
-            req.destroy();
-            reject(new Error('payload-too-large'));
-          }
-        });
-        req.on('error', reject);
-        stream.on('error', reject);
-        stream.on('finish', resolve);
-        req.pipe(stream);
+          tooLarge = written > MAX_PUT_BYTES;
+          done(tooLarge ? new Error('payload-too-large') : null, chunk);
+        },
       });
+      // Settles whichever end goes first, and closes the file when a client disappears mid-upload.
+      await pipeline(req, meter, fs.createWriteStream(tempPath));
 
       await fsp.rename(tempPath, target);
     } catch (error) {
       await fsp.rm(tempPath, { force: true }).catch(() => undefined);
-      if (aborted) {
+      if (tooLarge) {
         this.sendStatus(res, 413);
         return;
       }
@@ -539,32 +578,65 @@ export class WebdavServer {
       return;
     }
 
-    const destExisted = await this.exists(destTarget);
+    // Replacing a path with itself, with something inside it, or with the folder it lives in
+    // starts by removing the source. This also covers moving the share root.
+    if (isWithin(target, destTarget) || isWithin(destTarget, target)) {
+      this.sendStatus(res, 403);
+      return;
+    }
+
+    // As with PUT: a missing parent is the client's to create.
+    const destParent = await fsp.stat(path.dirname(destTarget)).catch(() => null);
+    if (!destParent?.isDirectory()) {
+      this.sendStatus(res, 409);
+      return;
+    }
+
+    const sourceStat = await fsp.stat(target);
+    const destBefore = await fsp.stat(destTarget).catch(() => null);
+    // On a case-insensitive disk `album` -> `Album` finds its own source at the destination.
+    const sameEntry =
+      destBefore !== null &&
+      destBefore.ino === sourceStat.ino &&
+      destBefore.dev === sourceStat.dev &&
+      foldName(target) === foldName(destTarget);
+    if (sameEntry && isCopy) {
+      this.sendStatus(res, 403);
+      return;
+    }
+    const destExisted = destBefore !== null && !sameEntry;
     // Overwrite defaults to 'T'; an explicit 'F' means don't clobber.
     if (destExisted && String(req.headers.overwrite ?? 'T').toUpperCase() === 'F') {
       this.sendStatus(res, 412);
       return;
     }
 
-    const sourceStat = await fsp.stat(target);
     const sourceFiles = sourceStat.isDirectory()
       ? await this.collectFiles(relative, target)
       : [relative];
 
+    // What is about to be replaced is still in the index, under names the new folder may not have.
+    const replacedFiles = destBefore?.isDirectory() && !sameEntry
+      ? await this.collectFiles(destRelative, destTarget)
+      : [];
+
     if (isCopy) {
-      await fsp.cp(target, destTarget, { recursive: true, force: true });
-    } else {
-      if (destExisted) {
-        await fsp.rm(destTarget, { recursive: true, force: true });
+      // Copied aside first, so a copy that fails half way has not cost the destination.
+      const staged = this.stagingPath(destTarget);
+      try {
+        await fsp.cp(target, staged, { recursive: true });
+        await this.replaceEntry(staged, destTarget, destExisted);
+      } catch (error) {
+        await fsp.rm(staged, { recursive: true, force: true }).catch(() => undefined);
+        throw error;
       }
-      await fsp.rename(target, destTarget);
+    } else {
+      await this.replaceEntry(target, destTarget, destExisted);
     }
 
     // A move invalidates the old paths; both operations create new ones.
-    if (!isCopy) {
-      for (const sourcePath of sourceFiles) {
-        this.contentManager.syncLibraryPath(this.toLibraryPath(sourcePath));
-      }
+    for (const stalePath of isCopy ? replacedFiles : [...sourceFiles, ...replacedFiles]) {
+      this.contentManager.syncLibraryPath(this.toLibraryPath(stalePath));
     }
     const destStat = await fsp.stat(destTarget);
     const destFiles = destStat.isDirectory()
@@ -575,6 +647,28 @@ export class WebdavServer {
     }
 
     this.sendStatus(res, destExisted ? 204 : 201);
+  }
+
+  /** A name next to `target` that is short whatever the target is called, on the same filesystem. */
+  private stagingPath(target: string): string {
+    return path.join(path.dirname(target), `.dav-${randomUUID()}.part`);
+  }
+
+  /** Puts `source` at `dest`, giving back what was there if that turns out not to be possible. */
+  private async replaceEntry(source: string, dest: string, destExists: boolean): Promise<void> {
+    if (!destExists) {
+      await fsp.rename(source, dest);
+      return;
+    }
+    const previous = this.stagingPath(dest);
+    await fsp.rename(dest, previous);
+    try {
+      await fsp.rename(source, dest);
+    } catch (error) {
+      await fsp.rename(previous, dest);
+      throw error;
+    }
+    await fsp.rm(previous, { recursive: true, force: true });
   }
 
   /**
@@ -636,6 +730,11 @@ export class WebdavServer {
       req.on('data', () => undefined);
       req.on('end', resolve);
       req.on('error', () => resolve());
+      // A client that hung up before the listeners were on emits nothing else any more.
+      req.on('close', () => resolve());
+      if (req.destroyed) {
+        resolve();
+      }
     });
   }
 

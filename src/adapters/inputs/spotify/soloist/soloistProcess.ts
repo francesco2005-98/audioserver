@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { createLogger } from '@/shared/logging/logger';
 import { resolveDataDir } from '@/shared/utils/file';
 import { advertisableIpv4Addresses } from '@/shared/utils/net';
@@ -429,12 +430,14 @@ async function runToCompletion(
     };
     child.stdout?.on('data', collect);
     child.stderr?.on('data', collect);
-    const timer = setTimeout(() => child.kill(), timeoutMs);
+    // Nothing to put away for a version question, so a build that hangs on it is not asked nicely.
+    const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);
     child.on('error', (error) => {
       clearTimeout(timer);
       resolve({ code: null, text: `${text}\n${error.message}` });
     });
-    child.on('exit', (code) => {
+    // 'close' rather than 'exit': the output can still be on its way when the process is gone.
+    child.on('close', (code) => {
       clearTimeout(timer);
       resolve({ code, text });
     });
@@ -461,6 +464,18 @@ const STORE_BUSY_MARKER = /another session is running|cannot lock data directory
  * waits, which from outside is indistinguishable from a slow start until the budget runs out.
  */
 const UNPAIRED_MARKER = /waiting for login|requires stored credentials/i;
+
+/**
+ * How long a run gets to leave on its own before it is killed outright.
+ *
+ * Shorter than what callers wait for its store: a process that ignores the request keeps its lock,
+ * and every track after it on that account would be refused until the server restarted.
+ */
+const KILL_GRACE_MS = 4000;
+/** How much of a line that never ends is kept; nothing read from the output is near this long. */
+const MAX_LINE_CHARS = 4096;
+/** How long after its process a run's last output may still arrive. */
+const OUTPUT_DRAIN_MS = 500;
 
 export type SoloistRunHandle = {
   /** Resolves with the exit code once the track is done and the process has gone. */
@@ -597,6 +612,7 @@ function runTracked(
   });
 
   let child: ChildProcess | null = null;
+  let killTimer: NodeJS.Timeout | null = null;
   const done = new Promise<number | null>((resolve) => {
     try {
       child = spawn(binary, args, {
@@ -641,9 +657,12 @@ function runTracked(
       }
       announce();
     };
-    const onOutput = (chunk: Buffer): void => {
-      const text = chunk.toString('utf8');
-      lines.push(text);
+    const onOutput = (stream: { rest: string; decoder: StringDecoder }, chunk: Buffer): void => {
+      const fresh = stream.decoder.write(chunk);
+      lines.push(fresh);
+      // A chunk ends wherever the pipe was cut, which is as often as not inside the one line that
+      // says what is wrong.
+      const text = stream.rest + fresh;
       if (lines.length > 400) lines.splice(0, lines.length - 200);
       const expiry = EXPIRY_RE.exec(text);
       if (expiry?.[1]) {
@@ -657,7 +676,9 @@ function runTracked(
       if (!fault && UNPAIRED_MARKER.test(text)) {
         fault = 'unpaired';
       }
-      for (const line of text.split('\n')) {
+      const complete = text.split('\n');
+      stream.rest = (complete.pop() ?? '').slice(-MAX_LINE_CHARS);
+      for (const line of complete) {
         const trimmed = line.trim();
         if (trimmed) {
           log.debug('soloist', { zoneId, line: trimmed.slice(0, 300) });
@@ -670,8 +691,12 @@ function runTracked(
         }
       }
     };
-    child.stdout?.on('data', onOutput);
-    child.stderr?.on('data', onOutput);
+    for (const pipe of [child.stdout, child.stderr]) {
+      const stream = { rest: '', decoder: new StringDecoder('utf8') };
+      pipe?.on('data', (chunk: Buffer) => onOutput(stream, chunk));
+      // The last line has no newline of its own when the process stops in the middle of one.
+      pipe?.on('end', () => stream.rest && onOutput(stream, Buffer.from('\n')));
+    }
 
     child.on('error', (error) => {
       log.warn('soloist failed', { zoneId, what, message: error.message });
@@ -680,6 +705,9 @@ function runTracked(
     });
     child.on('exit', (code) => {
       exited = true;
+      if (killTimer) {
+        clearTimeout(killTimer);
+      }
       announced?.stop();
       announced = null;
       resolveExpiry(undefined);
@@ -689,13 +717,21 @@ function runTracked(
           zoneId,
         });
       }
-      // Keep the tail on disk: without a terminal Soloist buffers, so this is the only record of
-      // what it said when something goes wrong.
-      void fsp
-        .writeFile(logPath, lines.join('').slice(-64_000), 'utf8')
-        .catch(() => undefined);
       log.debug('soloist exited', { zoneId, what, code });
-      resolve(code);
+      const finish = (): void => {
+        clearTimeout(drain);
+        child?.off('close', finish);
+        // Keep the tail on disk: without a terminal Soloist buffers, so this is the only record of
+        // what it said when something goes wrong.
+        void fsp
+          .writeFile(logPath, lines.join('').slice(-64_000), 'utf8')
+          .catch(() => undefined);
+        resolve(code);
+      };
+      // Not on 'exit' itself: a refused store says so in its last breath, and that line can still
+      // be in the pipe when the process has gone.
+      const drain = setTimeout(finish, OUTPUT_DRAIN_MS);
+      child?.once('close', finish);
     });
   });
 
@@ -704,8 +740,12 @@ function runTracked(
     expiresInDays,
     fault: () => fault,
     stop: () => {
-      if (child && child.exitCode === null) {
+      if (child && child.exitCode === null && child.signalCode === null) {
         child.kill();
+        if (!killTimer) {
+          killTimer = setTimeout(() => child?.kill('SIGKILL'), KILL_GRACE_MS);
+          killTimer.unref();
+        }
       }
     },
   };

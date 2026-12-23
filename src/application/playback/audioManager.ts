@@ -71,6 +71,12 @@ export class AudioManager {
    * genuinely live source never answers and must not be polled for the rest of its life.
    */
   private readonly durationWatchers = new Map<number, NodeJS.Timeout>();
+  /** Pipe sources about to be started again after their engine died; see `handleEngineTermination`. */
+  private readonly pipeRecoveryTimers = new Map<number, NodeJS.Timeout>();
+  private readonly lastPipeRecoveryAt = new Map<number, number>();
+  private readonly pipeRecoveryDelayMs = 250;
+  /** A session that dies again this soon after a recovery is not suffering from anything transient. */
+  private readonly pipeRecoveryMinRunMs = 5_000;
   private readonly durationPollMs = 500;
   /**
    * How long to keep asking. Generous, because a stream whose index sits at the end only states its
@@ -342,6 +348,7 @@ export class AudioManager {
   }
 
   public pausePlayback(zoneId: number): PlaybackSession | null {
+    this.cancelPipeRecovery(zoneId);
     const session = this.sessions.get(zoneId);
     if (!session || session.state !== 'playing') {
       return null;
@@ -425,7 +432,13 @@ export class AudioManager {
     return session;
   }
 
+  private cancelPipeRecovery(zoneId: number): void {
+    clearTimeout(this.pipeRecoveryTimers.get(zoneId));
+    this.pipeRecoveryTimers.delete(zoneId);
+  }
+
   public stopPlayback(zoneId: number): PlaybackSession | null {
+    this.cancelPipeRecovery(zoneId);
     const session = this.sessions.get(zoneId);
     if (!session) {
       return null;
@@ -899,6 +912,7 @@ export class AudioManager {
     metadata?: PlaybackMetadata,
     requiresPcm?: boolean,
   ): PlaybackSession | null {
+    this.cancelPipeRecovery(zoneId);
     let effectiveSource =
       playbackSource?.kind === 'url' && metadata?.isRadio
         ? { ...playbackSource, restartOnFailure: true }
@@ -1333,7 +1347,19 @@ export class AudioManager {
         this.log.info('pipe source ended; skipping restart', { zoneId, source: session.source });
         return;
       }
-      setTimeout(() => {
+      const lastRecovery = this.lastPipeRecoveryAt.get(zoneId);
+      if (lastRecovery !== undefined && Date.now() - lastRecovery < this.pipeRecoveryMinRunMs) {
+        this.lastPipeRecoveryAt.delete(zoneId);
+        this.log.warn('pipe source failed again right after a restart; giving up', {
+          zoneId,
+          source: session.source,
+        });
+        return;
+      }
+      this.cancelPipeRecovery(zoneId);
+      const timer = setTimeout(() => {
+        this.pipeRecoveryTimers.delete(zoneId);
+        this.lastPipeRecoveryAt.set(zoneId, Date.now());
         this.startWithResolvedSource(
           zoneId,
           session.source,
@@ -1341,7 +1367,8 @@ export class AudioManager {
           session.metadata,
           this.prefs.getPcmPreference(zoneId),
         );
-      }, 250);
+      }, this.pipeRecoveryDelayMs);
+      this.pipeRecoveryTimers.set(zoneId, timer);
     }
   }
 
@@ -1381,6 +1408,12 @@ export class AudioManager {
     // along than it really is — the next crossfade would fire `crossfadeSec` early
     // and the user sees the metadata jump *crossfadeSec* before the song actually ends.
     const session = this.sessions.get(zoneId);
+    const before = session && {
+      metadata: session.metadata,
+      source: session.source,
+      duration: session.duration,
+      playbackSource: session.playbackSource,
+    };
     if (session) {
       session.metadata = metadata ?? session.metadata;
       session.source = metadata?.audiopath ?? metadata?.title ?? 'crossfade';
@@ -1395,7 +1428,14 @@ export class AudioManager {
     });
 
     const success = await this.playbackService.inlineCrossfade(zoneSessionKey(zoneId), fadeIn, durationSec);
-    if (!success) return null;
+    if (!success) {
+      // The old track is still the one playing. Left as it was, the session would describe — and an
+      // engine restart would start — a track nobody hears.
+      if (session && before && session.playbackSource === nextPlaybackSource) {
+        Object.assign(session, before, { updatedAt: Date.now() });
+      }
+      return null;
+    }
 
     // Reset wall-clock anchors AFTER the blend completes — at this moment the new
     // track's audio is fully audible, so `crossfadedAt = now` correctly represents

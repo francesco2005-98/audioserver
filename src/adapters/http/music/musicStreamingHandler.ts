@@ -90,10 +90,13 @@ export class MusicStreamingHandler {
       return;
     }
 
-    const start = match[1] ? Number(match[1]) : 0;
-    const end = match[2] ? Number(match[2]) : size - 1;
+    // `bytes=-500` is the last 500 bytes, and an end past the file means its end (RFC 9110).
+    const isSuffix = !match[1] && Boolean(match[2]);
+    const start = isSuffix ? Math.max(0, size - Number(match[2])) : Number(match[1] || 0);
+    const end = match[2] && !isSuffix ? Math.min(Number(match[2]), size - 1) : size - 1;
 
-    if (Number.isNaN(start) || Number.isNaN(end) || start > end || end >= size) {
+    if (start > end) {
+      res.setHeader('Content-Range', `bytes */${size}`);
       this.send(res, 416, 'Invalid Range');
       return;
     }
@@ -132,6 +135,8 @@ export class MusicStreamingHandler {
         res.destroy(error as Error);
       }
     });
+    // pipe() leaves the file open when the client goes away mid-track.
+    res.once('close', () => stream.destroy());
     stream.pipe(res);
   }
 

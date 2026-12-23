@@ -200,12 +200,13 @@ test('users api: the last admin cannot be deleted without a Miniserver to fall b
   assert.equal(cfg.system.users?.length, 1);
 });
 
-test('users api: the last admin may go when a Miniserver pairing exists', async () => {
-  // Integrated mode still has Miniserver accounts to log in with.
+test('users api: the last admin stays even when a Miniserver pairing exists', async () => {
+  // Without an admin account the admin API asks nobody for a login, paired or not.
   const { call, cfg } = makeRoutes([{ username: 'admin', password: 'pw', admin: true }], true);
-  const { status } = await call('DELETE', '/users/admin');
-  assert.equal(status, 200);
-  assert.deepEqual(cfg.system.users, []);
+  const { status, body } = await call('DELETE', '/users/admin');
+  assert.equal(status, 409);
+  assert.equal(body.error, 'last-admin');
+  assert.equal(cfg.system.users?.length, 1);
 });
 
 test('users api: a non-object payload is refused', async () => {

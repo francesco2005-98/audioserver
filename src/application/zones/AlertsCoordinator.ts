@@ -98,6 +98,27 @@ export class AlertsCoordinator {
     return this.runSerialized(zoneId, () => this.stopAlertLocked(zoneId));
   }
 
+  /**
+   * Forget a zone's running alert because the zone itself is being torn down. There is nothing
+   * to restore it to, but its timers and its audio settings are kept per zone id and would
+   * otherwise reach into the zone built in its place: a TTS gain left on every later track.
+   */
+  public discardAlert(ctx: ZoneContext): void {
+    const alert = ctx.alert;
+    if (!alert) {
+      return;
+    }
+    if (alert.stopTimer) {
+      clearTimeout(alert.stopTimer);
+    }
+    if (alert.volumeTimer) {
+      clearTimeout(alert.volumeTimer);
+    }
+    this.zoneAudioPrefs.setTransientGainDb(ctx.id, null);
+    this.zoneAudioPrefs.setAlertPreDelayFloorMs(ctx.id, null);
+    ctx.alert = undefined;
+  }
+
   private runSerialized(zoneId: number, fn: () => Promise<void>): Promise<void> {
     const previous = this.opChain.get(zoneId) ?? Promise.resolve();
     const next = previous.catch(() => undefined).then(fn);
@@ -136,6 +157,12 @@ export class AlertsCoordinator {
     // (issues #262/#276/#279). Looping alerts (alarm/firealarm) never take this path —
     // AudioClip cannot loop indefinitely.
     if (!media.loop && (await this.tryNativeAlert(zoneId, ctx, type, media, volume))) {
+      return;
+    }
+
+    if (this.zoneRepo.get(zoneId) !== ctx) {
+      // The zone was rebuilt while its output was asked: this context no longer plays anywhere.
+      this.log.debug('alert dropped; zone was reconfigured meanwhile', { zoneId, type });
       return;
     }
 
@@ -517,6 +544,10 @@ export class AlertsCoordinator {
       if (drainMs > 0) {
         this.log.debug('waiting for output drain before alert handoff', { zoneId, drainMs });
         await new Promise<void>((resolve) => setTimeout(resolve, drainMs));
+        if (this.zoneRepo.get(zoneId) !== ctx) {
+          // Rebuilt from a new configuration while draining; there is nothing to restore into.
+          return;
+        }
       }
     }
 

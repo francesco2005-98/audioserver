@@ -37,6 +37,7 @@ import {
 export class PulseSoundCard {
   private readonly log = createLogger('Audio', 'PulseCard');
   private readonly cards = new Map<number, CardSocket>();
+  private readonly opening = new Map<number, Promise<boolean>>();
   private clientConfigWritten: Promise<string> | null = null;
 
   /**
@@ -75,7 +76,11 @@ export class PulseSoundCard {
       await fsp.mkdir(this.runtimeDir, { recursive: true });
       await fsp.writeFile(file, 'enable-shm = no\nautospawn = no\n', 'utf8');
       return file;
-    })();
+    })().catch((error: unknown) => {
+      // Not remembered: a disk that was full once must not cost every later track its sound.
+      this.clientConfigWritten = null;
+      throw error;
+    });
     return this.clientConfigWritten;
   }
 
@@ -84,6 +89,16 @@ export class PulseSoundCard {
     if (this.cards.has(id)) {
       return true;
     }
+    // Two callers at once would each open one, and the second unlinks the socket of the first.
+    let opening = this.opening.get(id);
+    if (!opening) {
+      opening = this.open(id).finally(() => this.opening.delete(id));
+      this.opening.set(id, opening);
+    }
+    return opening;
+  }
+
+  private async open(id: number): Promise<boolean> {
     const socketPath = this.socketPathFor(id);
     try {
       await fsp.mkdir(this.runtimeDir, { recursive: true });
@@ -440,6 +455,10 @@ class CardSocket {
       server.once('error', reject);
       server.listen(this.socketPath, () => {
         server.off('error', reject);
+        // An accept that fails later on is one client's bad luck, not the end of the process.
+        server.on('error', (error) => {
+          this.log.warn('audio socket error', { id: this.id, message: error.message });
+        });
         this.server = server;
         this.log.debug('sound card listening', { id: this.id, socket: this.socketPath });
         resolve();

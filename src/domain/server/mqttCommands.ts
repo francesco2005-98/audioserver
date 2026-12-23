@@ -67,8 +67,10 @@ function parseTopic(prefix: string, topic: string): ParsedTopic {
 }
 
 function clampInt(value: unknown, min: number, max: number): number | null {
-  const n = typeof value === 'number' ? value : Number(String(value ?? '').trim());
-  if (!Number.isFinite(n)) {
+  // Number('') is 0: an empty message must not mute a room or restart a track.
+  const text = String(value ?? '').trim();
+  const n = typeof value === 'number' ? value : Number(text);
+  if (text === '' || !Number.isFinite(n)) {
     return null;
   }
   return Math.min(max, Math.max(min, Math.round(n)));

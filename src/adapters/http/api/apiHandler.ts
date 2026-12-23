@@ -211,6 +211,7 @@ export type ApiHandlerDeps = {
     name?: string;
     clientId?: string;
     host?: string;
+    secure?: boolean;
   }) => Promise<ApiLocalDestination | null>;
   /** Removes a local destination; false when there is no such one. */
   removeLocalDestination: (id: string) => Promise<boolean>;
@@ -353,6 +354,14 @@ const DESTINATION_ACTIONS = new Set([
   'cover',
   'alert',
 ]);
+
+/** Whether the caller speaks https, to this server or to a proxy in front of it. */
+function arrivedOverTls(req: IncomingMessage): boolean {
+  if ((req.socket as { encrypted?: boolean } | undefined)?.encrypted === true) return true;
+  const forwarded = req.headers['x-forwarded-proto'];
+  const proto = (Array.isArray(forwarded) ? forwarded[0] : forwarded)?.split(',')[0];
+  return proto?.trim().toLowerCase() === 'https';
+}
 
 /**
  * Which client is asking, when it says so.
@@ -1218,6 +1227,7 @@ export class ApiHandler {
       // The address that reached us is the one address this caller is known to be able to
       // use — a configured bind address may be 0.0.0.0, or an interface it cannot route to.
       ...(req.headers.host ? { host: req.headers.host } : {}),
+      ...(arrivedOverTls(req) ? { secure: true } : {}),
     });
     if (!destination) {
       this.sendJson(res, 501, {

@@ -73,7 +73,7 @@ export type SqueezeliteGroupCoordinator = {
 type PendingGroup = {
   expectedZones: Set<number>;
   startedAt: number;
-  timeoutId: NodeJS.Timeout;
+  timeoutId?: NodeJS.Timeout;
   pollId?: NodeJS.Timeout;
 };
 
@@ -202,47 +202,50 @@ class SqueezeliteGroupController {
       return { grouped: false, leaderZoneId: zoneId, expectedCount: 1 };
     }
 
+    // Every play gets a round of its own. Carrying the previous one over also carried its timers: a
+    // round that had used them up never started a group with a silent member again, and one that was
+    // still running started the new track before its members had buffered.
     const existing = this.pendingGroups.get(leaderZoneId);
     if (existing) {
-      existing.expectedZones = activeZones;
-      // Refresh startedAt so checkPendingGroupReady doesn't skip this round
-      // with "timeout handler will start the group" when called for a new play.
-      existing.startedAt = Date.now();
-    } else {
-      this.pendingGroups.set(leaderZoneId, {
-        expectedZones: activeZones,
-        startedAt: Date.now(),
-        timeoutId: setTimeout(() => {
-          const pending = this.pendingGroups.get(leaderZoneId);
-          if (!pending) return;
-          void (async () => {
-            const started = await this.startGroup(leaderZoneId, pending.expectedZones);
-            if (started) {
-              this.pendingGroups.delete(leaderZoneId);
-              return;
-            }
-            // Nothing was ready yet; extend the window and keep polling.
-            pending.startedAt = Date.now();
-            pending.timeoutId = setTimeout(() => {
-              const again = this.pendingGroups.get(leaderZoneId);
-              if (!again) return;
-              void this.startGroup(leaderZoneId, again.expectedZones).then((ok) => {
-                if (ok) this.pendingGroups.delete(leaderZoneId);
-              });
-            }, this.readyTimeoutMs);
-            pending.timeoutId.unref?.();
-            this.schedulePendingCheck(leaderZoneId);
-          })();
-        }, this.readyTimeoutMs),
-      });
-      // Start polling immediately so we don't depend on events.
-      this.schedulePendingCheck(leaderZoneId);
+      this.clearPendingTimers(existing);
     }
+    const pending: PendingGroup = { expectedZones: activeZones, startedAt: Date.now() };
+    this.pendingGroups.set(leaderZoneId, pending);
+    this.armStartTimeout(leaderZoneId, pending, true);
+    // Start polling immediately so we don't depend on events.
+    this.schedulePendingCheck(leaderZoneId);
     return {
       grouped: true,
       leaderZoneId,
       expectedCount: activeZones.size,
     };
+  }
+
+  /** Start with whoever is ready once the window closes; when nobody is, wait one more window. */
+  private armStartTimeout(leaderZoneId: number, pending: PendingGroup, extend: boolean): void {
+    pending.timeoutId = setTimeout(() => {
+      void (async () => {
+        if (this.pendingGroups.get(leaderZoneId) !== pending) return;
+        const started = await this.startGroup(leaderZoneId, pending.expectedZones);
+        if (this.pendingGroups.get(leaderZoneId) !== pending) return;
+        if (started || !extend) {
+          this.clearPendingTimers(pending);
+          this.pendingGroups.delete(leaderZoneId);
+          return;
+        }
+        // Nothing was ready yet; extend the window and keep polling.
+        pending.startedAt = Date.now();
+        this.armStartTimeout(leaderZoneId, pending, false);
+        this.schedulePendingCheck(leaderZoneId);
+      })();
+    }, this.readyTimeoutMs);
+    pending.timeoutId.unref?.();
+  }
+
+  private clearPendingTimers(pending: PendingGroup): void {
+    clearTimeout(pending.timeoutId);
+    clearTimeout(pending.pollId);
+    pending.pollId = undefined;
   }
 
   public notifyBufferReady(zoneId: number): void {
@@ -285,11 +288,7 @@ class SqueezeliteGroupController {
       }
     }
     if (total >= 2 && ready >= total) {
-      clearTimeout(pending.timeoutId);
-      if (pending.pollId) {
-        clearTimeout(pending.pollId);
-        pending.pollId = undefined;
-      }
+      this.clearPendingTimers(pending);
       this.pendingGroups.delete(leaderZoneId);
       await this.startGroup(leaderZoneId, pending.expectedZones);
       return;
@@ -409,10 +408,7 @@ class SqueezeliteGroupController {
     if (entries.length < 2) return false;
     const pending = this.pendingGroups.get(leaderZoneId);
     if (pending) {
-      clearTimeout(pending.timeoutId);
-      if (pending.pollId) {
-        clearTimeout(pending.pollId);
-      }
+      this.clearPendingTimers(pending);
       this.pendingGroups.delete(leaderZoneId);
     }
     await Promise.all(entries.map(async ({ player }) => player.stop().catch(() => undefined)));

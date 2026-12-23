@@ -17,6 +17,9 @@ import type { ComponentLogger } from '@/shared/logging/logger';
 const execFileAsync = promisify(execFile);
 const GPIOSET_BIN = 'gpioset';
 const DEFAULT_OFF_DELAY_MS = 300_000;
+// Commands for one device run one after the other, so one that never exits would hold back
+// every later switch of that device, the OFF of a running amp included.
+const COMMAND_TIMEOUT_MS = 10_000;
 
 export type PowerSignal = 0 | 1;
 export type PowerStateSnapshot = {
@@ -121,6 +124,40 @@ export class PowerManager {
       runtime.offTimer = null;
     }
     this.zones.delete(zoneId);
+  }
+
+  /**
+   * Drop the runtimes before the zones are rebuilt from a new configuration.
+   *
+   * A zone that keeps its switching actions needs nothing more: its rebuilt context starts
+   * stopped, and that drives the relay off through the idle delay. A zone that is gone, or that
+   * now switches something else, leaves nobody who knows the old relay, so an amp that was on
+   * at the moment of the config push stayed on for good. Those are switched off here.
+   */
+  public clearForReconfigure(nextZones: readonly ZoneConfig[]): void {
+    for (const zoneId of [...this.zones.keys()]) {
+      this.clearZoneForReconfigure(
+        zoneId,
+        nextZones.find((zone) => zone.id === zoneId),
+      );
+    }
+  }
+
+  public clearZoneForReconfigure(zoneId: number, next: ZoneConfig | undefined): void {
+    const runtime = this.zones.get(zoneId);
+    this.clearZone(zoneId);
+    if (!runtime) {
+      return;
+    }
+    const nextActions = next ? normalizePowerManagerConfig(next.powerManager ?? null).actions : [];
+    if (powerActionsEqual(runtime.config.actions, nextActions)) {
+      return;
+    }
+    void runtime.inflight.then(async () => {
+      if (runtime.currentSignal === 1) {
+        await releasePowerActions(this.executor, runtime.config.actions, this.log, { zoneId });
+      }
+    });
   }
 
   public clearAll(): void {
@@ -252,7 +289,9 @@ export class PowerManager {
     }
     runtime.inflight = runtime.inflight
       .then(async () => {
-        const fresh = this.zones.get(zoneId);
+        // Only this very runtime: a zone rebuilt meanwhile keeps books of its own, and what
+        // this switch does to the old relay must not be written into them.
+        const fresh = this.zones.get(zoneId) === runtime ? runtime : undefined;
         if (!fresh || fresh.desiredSignal !== signal || fresh.currentSignal === signal) {
           this.log.spam('zone power manager skipped apply', {
             zoneId,
@@ -283,7 +322,10 @@ export class PowerManager {
             });
           }
         }
-        const active = this.zones.get(zoneId);
+        const active = this.zones.get(zoneId) === runtime ? runtime : undefined;
+        if (!active && allSucceeded) {
+          runtime.currentSignal = signal;
+        }
         // Only record the signal as applied when every action succeeded. Latching
         // currentSignal after a failed switch would make a stuck relay look settled,
         // and the desired/current equality guards would never retry it (#293).
@@ -338,6 +380,30 @@ export class PowerManager {
   }
 }
 
+export function powerActionsEqual(
+  a: readonly NormalizedPowerAction[],
+  b: readonly NormalizedPowerAction[],
+): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/** Switch off a relay that no configuration refers to any more. */
+export async function releasePowerActions(
+  executor: PowerManagerExecutor,
+  actions: readonly NormalizedPowerAction[],
+  log: ComponentLogger,
+  context: Record<string, unknown>,
+): Promise<void> {
+  for (const action of actions) {
+    try {
+      await executor.execute(action, 0);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      log.warn('power action release failed', { ...context, action: action.type, message });
+    }
+  }
+}
+
 export type PowerCommandRunner = (file: string, args: string[]) => Promise<unknown>;
 
 export class SystemPowerManagerExecutor implements PowerManagerExecutor {
@@ -355,7 +421,8 @@ export class SystemPowerManagerExecutor implements PowerManagerExecutor {
 
   // Injectable command runner (defaults to execFile); overridable so the crelay retry path
   // can be unit-tested without spawning a real subprocess.
-  constructor(private readonly runCommand: PowerCommandRunner = (file, args) => execFileAsync(file, args)) {}
+  constructor(private readonly runCommand: PowerCommandRunner = (file, args) =>
+    execFileAsync(file, args, { timeout: COMMAND_TIMEOUT_MS })) {}
 
   public execute(action: NormalizedPowerAction, signal: PowerSignal): Promise<void> {
     const key = deviceKey(action);
@@ -639,8 +706,15 @@ async function requestUrl(
       (res) => {
         const code = typeof res.statusCode === 'number' ? res.statusCode : 0;
         if (code >= 300 && code < 400 && res.headers.location) {
-          const location = new URL(res.headers.location, target).toString();
           res.resume();
+          let location: string;
+          try {
+            location = new URL(res.headers.location, target).toString();
+          } catch {
+            // Thrown in this callback it would be an uncaught exception, not a failed switch.
+            reject(new Error('invalid redirect location'));
+            return;
+          }
           resolve(requestUrl(location, method, body, redirects + 1));
           return;
         }

@@ -119,6 +119,8 @@ export class AirPlayOutput implements ZoneOutput {
   private running = false;
   private starting = false;
   private paused = false;
+  /** Bumped by pause and stop; a start that takes seconds checks whether it is still wanted. */
+  private interruptToken = 0;
   private lastSession: PlaybackSession | null = null;
   private attachedLeaderId: number | null = null;
   private groupSource: PassThrough | null = null;
@@ -176,6 +178,7 @@ export class AirPlayOutput implements ZoneOutput {
 
   public async play(session: PlaybackSession): Promise<void> {
     this.paused = false;
+    const token = this.interruptToken;
     const isNewTrack = Boolean(this.lastSession && this.lastSession.stream?.id !== session.stream?.id);
     this.lastSession = session;
 
@@ -226,6 +229,9 @@ export class AirPlayOutput implements ZoneOutput {
       this.log.info('joined leader AirPlay session (multiroom)', { zoneId: this.zoneId });
       return;
     }
+    if (token !== this.interruptToken) {
+      return;
+    }
 
     if (this.running || this.starting) {
       // Already active; just make sure the source is bound and volume is current.
@@ -239,6 +245,9 @@ export class AirPlayOutput implements ZoneOutput {
     }
 
     const engineReady = await this.waitForEngine();
+    if (token !== this.interruptToken) {
+      return;
+    }
     if (!engineReady) {
       this.log.warn('AirPlay output skipped; no active audio engine session', { zoneId: this.zoneId });
       this.ports.outputHandlers.onOutputError(this.zoneId, 'airplay engine not ready');
@@ -248,7 +257,11 @@ export class AirPlayOutput implements ZoneOutput {
     // If we lead a group with members, start every member sample-accurately from a
     // shared NTP anchor instead of a solo start. Falls through to solo when we are
     // not a leader-with-members (or the synced start could not be set up).
-    if (await this.ports.airplayGroup.startSyncedGroup(this.zoneId, true)) {
+    const synced = await this.ports.airplayGroup.startSyncedGroup(this.zoneId, true);
+    if (token !== this.interruptToken) {
+      return;
+    }
+    if (synced) {
       this.running = true;
       this.clearRetry();
       void this.updateMetadata(session);
@@ -267,6 +280,9 @@ export class AirPlayOutput implements ZoneOutput {
       const pcmTimeoutMs =
         session.playbackSource.kind === 'pipe' ? this.pcmPipeTimeoutMs : this.pcmStartTimeoutMs;
       const ready = await this.waitForPcmStream(stream, pcmTimeoutMs);
+      if (token !== this.interruptToken) {
+        return;
+      }
       if (!ready) {
         this.log.warn('AirPlay output skipped; PCM stream not ready', {
           zoneId: this.zoneId,
@@ -277,6 +293,13 @@ export class AirPlayOutput implements ZoneOutput {
         return;
       }
       const started = await this.sender.start(stream, this.currentVolume);
+      if (token !== this.interruptToken) {
+        // A stop already took the sender down. A pause had nothing to hold yet, so it is owed one.
+        if (started && this.paused) {
+          this.sender.pause();
+        }
+        return;
+      }
       if (!started) {
         this.starting = false;
         this.scheduleRetry();
@@ -286,10 +309,12 @@ export class AirPlayOutput implements ZoneOutput {
       this.clearRetry();
       this.assertDeviceVolume('play');
     } finally {
-      this.starting = false;
+      if (token === this.interruptToken) {
+        this.starting = false;
+      }
     }
 
-    void this.updateMetadata(session);
+    void this.updateMetadata(this.lastSession ?? session);
     this.startProgressTimer();
     await this.ports.airplayGroup.syncGroupMembers(this);
   }
@@ -300,6 +325,9 @@ export class AirPlayOutput implements ZoneOutput {
     }
     this.log.info('AirPlay pause', { zoneId: this.zoneId, zoneName: this.zoneName });
     this.paused = true;
+    this.interruptToken += 1;
+    // A start being retried would otherwise bring the zone back by itself.
+    this.clearRetry();
     this.stopProgressTimer();
     this.clearVolumeAssert();
     this.sender.pause();
@@ -345,6 +373,7 @@ export class AirPlayOutput implements ZoneOutput {
 
   public async stop(_session: PlaybackSession | null): Promise<void> {
     this.log.info('AirPlay stop', { zoneId: this.zoneId, zoneName: this.zoneName });
+    this.interruptToken += 1;
     this.clearRetry();
     this.stopProgressTimer();
     this.clearVolumeAssert();
@@ -383,8 +412,11 @@ export class AirPlayOutput implements ZoneOutput {
   }
 
   public async dispose(): Promise<void> {
-    await this.stop(null);
+    const stopped = this.stop(null);
+    // Not after the wait: a config push registers this zone's new output meanwhile, and that one
+    // would be the one taken out of the group.
     this.ports.airplayGroup.unregister(this.zoneId);
+    await stopped;
   }
 
   public async setVolume(level: number): Promise<void> {
@@ -513,12 +545,19 @@ export class AirPlayOutput implements ZoneOutput {
     if (!this.groupSource) {
       return false;
     }
+    const token = this.interruptToken;
     const started = await this.sender.startForGroup(
       this.groupSource,
       this.currentVolume,
       anchorNtp,
       reAnchor,
     );
+    if (token !== this.interruptToken) {
+      if (started && this.paused) {
+        this.sender.pause();
+      }
+      return false;
+    }
     this.running = started;
     this.starting = false;
     if (started) {
@@ -551,6 +590,7 @@ export class AirPlayOutput implements ZoneOutput {
   }
 
   public async stopLocal(): Promise<void> {
+    this.interruptToken += 1;
     this.stopProgressTimer();
     this.clearVolumeAssert();
     this.sender.stop();
@@ -650,7 +690,8 @@ export class AirPlayOutput implements ZoneOutput {
         this.clearRetry();
         return;
       }
-      void this.play(session);
+      // The zone may have moved on to another track since the attempt that failed.
+      void this.play(this.lastSession ?? session);
     }, this.retryIntervalMs);
   }
 

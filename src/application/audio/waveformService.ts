@@ -66,6 +66,14 @@ export class WaveformService {
       return null;
     }
     const stored = this.store.getWaveform(path);
+    // Also on a hit: the file may have been replaced since, which costs a stat to find out. The next
+    // request then gets the new shape.
+    this.prepare(audiopath, path).catch((err: unknown) => {
+      this.log.warn('waveform could not be prepared', {
+        path,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    });
     if (stored) {
       return {
         buckets: [...stored.buckets],
@@ -73,7 +81,6 @@ export class WaveformService {
         buckets_total: stored.buckets.length,
       };
     }
-    void this.prepare(audiopath, path);
     return null;
   }
 
@@ -108,7 +115,7 @@ export class WaveformService {
     } catch {
       // Unreadable now; the decode below will fail too and mark it, so nothing is assumed here.
     }
-    if (file && this.store.getWaveform(path, file)) {
+    if (this.store.getWaveform(path, file)) {
       return;
     }
     const waveform = await computeWaveform(path);

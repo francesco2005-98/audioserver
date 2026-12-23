@@ -753,13 +753,25 @@ export class LocalLibraryStore {
    * Removes rows for a storage that the current scan did not see — the files were
    * deleted or moved while the server was not looking. `seenRelPaths` must be the
    * complete set the scan just indexed for that storage.
+   *
+   * `unreadableDirs` are directories the scan could not look into. Rows below them are kept:
+   * nothing was learned about those files, which is not the same as learning they are gone.
    */
-  public deleteTracksMissingFrom(storageId: string, seenRelPaths: Set<string>): number {
+  public deleteTracksMissingFrom(
+    storageId: string,
+    seenRelPaths: Set<string>,
+    unreadableDirs: readonly string[] = [],
+  ): number {
     const db = this.requireDb();
     const existing = db
       .prepare('SELECT rel_path FROM tracks WHERE storage_id = ?')
       .all(storageId) as Array<{ rel_path: string }>;
-    const stale = existing.filter((row) => !seenRelPaths.has(row.rel_path));
+    const keptPrefixes = unreadableDirs.map((dir) => `${dir}${path.sep}`);
+    const stale = existing.filter(
+      (row) =>
+        !seenRelPaths.has(row.rel_path) &&
+        !keptPrefixes.some((prefix) => row.rel_path.startsWith(prefix)),
+    );
     if (stale.length === 0) {
       return 0;
     }
@@ -1301,20 +1313,37 @@ export class LocalLibraryStore {
         return false;
       }
       // Compact positions above the removed one.
-      db.prepare(
-        `UPDATE local_playlist_items
-         SET position = position - 1
-         WHERE playlist_id = ? AND position > ?`,
-      ).run(pid, pos);
+      this.shiftPlaylistItems(pid, pos + 1, Number.MAX_SAFE_INTEGER, -1);
       db.prepare('UPDATE local_playlists SET updated_at = ? WHERE id = ?').run(Date.now(), pid);
       return true;
     });
     return tx(id, position);
   }
 
+  /**
+   * Shifts the items at positions `first`..`last` by one.
+   *
+   * Two steps through negative numbers, because `position` is part of the primary key and SQLite
+   * checks it row by row: moving 0→1 while 1 is still taken fails the whole statement, and which
+   * row goes first depends on the order the rows were inserted in.
+   */
+  private shiftPlaylistItems(playlistId: number, first: number, last: number, by: 1 | -1): void {
+    const db = this.requireDb();
+    db.prepare(
+      `UPDATE local_playlist_items
+       SET position = -(position + ?) - 1
+       WHERE playlist_id = ? AND position >= ? AND position <= ?`,
+    ).run(by, playlistId, first, last);
+    db.prepare(
+      `UPDATE local_playlist_items
+       SET position = -position - 1
+       WHERE playlist_id = ? AND position < 0`,
+    ).run(playlistId);
+  }
+
   public movePlaylistItem(id: number, from: number, to: number): boolean {
     const db = this.requireDb();
-    const tx = db.transaction((pid: number, fromPos: number, toPos: number) => {
+    const tx = db.transaction((pid: number, fromPos: number, requestedPos: number) => {
       const item = db
         .prepare('SELECT * FROM local_playlist_items WHERE playlist_id = ? AND position = ?')
         .get(pid, fromPos) as PlaylistItemRow | undefined;
@@ -1325,18 +1354,16 @@ export class LocalLibraryStore {
         pid,
         fromPos,
       );
+      // A target outside the list would leave a gap in the positions, and every later edit
+      // addresses items by position.
+      const { remaining } = db
+        .prepare('SELECT COUNT(*) AS remaining FROM local_playlist_items WHERE playlist_id = ?')
+        .get(pid) as { remaining: number };
+      const toPos = Math.min(Math.max(requestedPos, 0), remaining);
       if (toPos > fromPos) {
-        db.prepare(
-          `UPDATE local_playlist_items
-           SET position = position - 1
-           WHERE playlist_id = ? AND position > ? AND position <= ?`,
-        ).run(pid, fromPos, toPos);
+        this.shiftPlaylistItems(pid, fromPos + 1, toPos, -1);
       } else {
-        db.prepare(
-          `UPDATE local_playlist_items
-           SET position = position + 1
-           WHERE playlist_id = ? AND position >= ? AND position < ?`,
-        ).run(pid, toPos, fromPos);
+        this.shiftPlaylistItems(pid, toPos, fromPos - 1, 1);
       }
       db.prepare(
         `INSERT INTO local_playlist_items

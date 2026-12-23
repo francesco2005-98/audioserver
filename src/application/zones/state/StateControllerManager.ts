@@ -113,7 +113,10 @@ export class StateControllerManager {
       await Promise.resolve(controller.start());
       this.log.info('state controller started', { zoneId: zone.id, controller: controllerId });
     } catch (err) {
-      this.controllers.delete(zone.id);
+      if (this.controllers.get(zone.id) === controller) {
+        this.controllers.delete(zone.id);
+      }
+      await this.stopControllerSafely(zone.id, controller);
       this.log.warn('state controller start failed', {
         zoneId: zone.id,
         controller: controllerId,

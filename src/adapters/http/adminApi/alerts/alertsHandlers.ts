@@ -6,7 +6,7 @@ import type { AlertFilesPort } from '@/ports/AlertFilesPort';
 import { ensureDir } from '@/shared/utils/file';
 import type { Route } from '@/adapters/http/adminApi/routeTypes';
 
-const MAX_EVENT_SOUND_UPLOAD_JSON_BODY_BYTES = 32 * 1024 * 1024;
+const MAX_ALERT_UPLOAD_JSON_BODY_BYTES = 32 * 1024 * 1024;
 const EVENT_SOUNDS_DIR = resolve(process.cwd(), 'public', 'alerts', 'Event_Sounds');
 const ALLOWED_EVENT_SOUND_EXTENSIONS = new Set(['.mp3', '.wav', '.ogg', '.m4a', '.aac', '.flac']);
 
@@ -54,7 +54,7 @@ async function handleEventSoundUpload(
   res: ServerResponse,
   deps: AlertsHandlerDeps,
 ): Promise<void> {
-  const body = (await deps.readJsonBody(req, res, MAX_EVENT_SOUND_UPLOAD_JSON_BODY_BYTES)) as
+  const body = (await deps.readJsonBody(req, res, MAX_ALERT_UPLOAD_JSON_BODY_BYTES)) as
     | { filename?: string; data?: string }
     | null;
   if (res.writableEnded) {
@@ -117,7 +117,7 @@ async function handleAlertFileUpdate(
   alertId: string,
   deps: AlertsHandlerDeps,
 ): Promise<void> {
-  const body = (await deps.readJsonBody(req, res)) as { data?: string } | null;
+  const body = (await deps.readJsonBody(req, res, MAX_ALERT_UPLOAD_JSON_BODY_BYTES)) as { data?: string } | null;
   if (res.writableEnded) {
     return;
   }

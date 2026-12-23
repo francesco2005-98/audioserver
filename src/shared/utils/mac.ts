@@ -12,6 +12,16 @@ export function normalizeMacId(value?: string | null): string | null {
   return cleaned || null;
 }
 
+/**
+ * A Loxone device serial in the form used everywhere here: 12 upper-case hex digits. Anything
+ * that is not a serial with separators is only trimmed, so it still compares with itself.
+ */
+export function normalizeSerial(value: unknown): string {
+  const text = typeof value === 'string' ? value.trim().toUpperCase() : '';
+  const compact = text.replace(/[\s:._-]/g, '');
+  return /^[0-9A-F]{12}$/.test(compact) ? compact : text;
+}
+
 // Bridges and container links. Their MACs are random per container or host
 // setup, so a serial taken from them does not survive a redeploy.
 const VIRTUAL_INTERFACE = /^(docker|br-|veth|virbr|cni|flannel|cali|vxlan|tun|tap|wg|zt|tailscale|lxc|podman)/i;

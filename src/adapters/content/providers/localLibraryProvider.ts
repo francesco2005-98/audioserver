@@ -45,6 +45,8 @@ const ARTIST_COVER_CANDIDATES = ['artist.jpg', 'artist.jpeg', 'artist.png', 'art
 const NAS_DIR_TIMEOUT_MS = 3000;
 /** Quiet period before queued path changes are indexed, so a file copy settles first. */
 const PATH_SYNC_SETTLE_MS = 1500;
+/** Ceiling per artwork request. The scan waits for album covers, so a dead host must not hold it. */
+const REMOTE_ART_TIMEOUT_MS = 20_000;
 const MUSICBRAINZ_ENDPOINT = 'https://musicbrainz.org/ws/2/release/';
 const MUSICBRAINZ_ARTIST_ENDPOINT = 'https://musicbrainz.org/ws/2/artist/';
 const WIKIDATA_CLAIMS_ENDPOINT = 'https://www.wikidata.org/w/api.php';
@@ -200,6 +202,15 @@ export class LocalLibraryProvider {
   private pathSyncTimer: NodeJS.Timeout | null = null;
   private pathSyncRunning = false;
   private onPathSyncSettled: (() => void) | null = null;
+  /** A rescan asked for while one was running; see {@link rescan}. */
+  private queuedRescan: RescanOptions | null = null;
+  /** Files indexed incrementally while a scan was running, which its walk may have missed. */
+  private readonly syncedDuringScan = new Set<string>();
+  /**
+   * Called whenever the index has changed on its own schedule (scan finished, uploads indexed),
+   * before the notification goes out — clients browse again on that notification.
+   */
+  public onIndexChanged: (() => void) | null = null;
 
   constructor(notifier: NotifierPort, configPort: ConfigPort) {
     this.notifier = notifier;
@@ -356,14 +367,31 @@ export class LocalLibraryProvider {
 
   /**
    * Triggers a full rescan of /data/music including NAS storages.
+   *
+   * A request that arrives during a scan runs once that scan is done. The running one read the
+   * storage list at its own start, so dropping the request would leave a share added meanwhile
+   * unindexed until somebody thought of rescanning by hand.
    */
   public async rescan(options: RescanOptions = {}): Promise<void> {
     if (this.scanning) {
-      this.log.debug('ignoring rescan request; job already running');
+      this.log.debug('rescan already running; queueing another pass');
+      this.queuedRescan = {
+        silent: (this.queuedRescan?.silent ?? true) && (options.silent ?? false),
+      };
       return;
     }
+    await this.runRescan(options);
+    while (this.queuedRescan && !this.scanning) {
+      const next = this.queuedRescan;
+      this.queuedRescan = null;
+      await this.runRescan(next);
+    }
+  }
+
+  private async runRescan(options: RescanOptions): Promise<void> {
 
     this.scanning = true;
+    this.syncedDuringScan.clear();
     this.stats = null;
     const silent = options.silent ?? false;
     this.updateScanStatus(1, silent);
@@ -417,6 +445,7 @@ export class LocalLibraryProvider {
       const stats: LibraryStats = this.store.getStats();
       this.stats = stats;
       this.log.info('library scan complete', { ...stats });
+      this.onIndexChanged?.();
       this.updateScanStatus(2, silent, stats);
       this.updateScanStatus(2, silent, stats); // audio server emits duplicated "finished" events
       this.updateScanStatus(0, silent, stats);
@@ -463,6 +492,7 @@ export class LocalLibraryProvider {
         return 'ignored';
       }
       this.store.deleteTracksByAudiopath(existing.audiopath);
+      this.syncedDuringScan.delete(safeRel);
       this.stats = null;
       return 'removed';
     }
@@ -476,6 +506,10 @@ export class LocalLibraryProvider {
     }
 
     await this.addTrack(storageId, safeRel);
+    if (this.scanning) {
+      // The walk may already have been through this folder, and would prune a row it never saw.
+      this.syncedDuringScan.add(safeRel);
+    }
     this.stats = null;
     return existing ? 'updated' : 'added';
   }
@@ -581,7 +615,9 @@ export class LocalLibraryProvider {
         const stats: LibraryStats = this.store.getStats();
         this.stats = stats;
         this.log.info('library updated incrementally', { changed, ...stats });
-        this.updateScanStatus(0, false, stats);
+        this.onIndexChanged?.();
+        // Uploads settle during a scan too; that must not announce the scan as finished.
+        this.updateScanStatus(this.scanning ? 1 : 0, false, stats);
       }
     } finally {
       this.pathSyncRunning = false;
@@ -663,6 +699,7 @@ export class LocalLibraryProvider {
 
     if (normalized === 'library-local-playlists') {
       const playlists = await this.listPlaylists(offset, limit);
+      const total = this.getPlaylistCount();
       const items: ContentFolderItem[] = playlists.map((playlist) => ({
         id: playlist.audiopath,
         name: playlist.name,
@@ -675,7 +712,7 @@ export class LocalLibraryProvider {
         kind: 'playlist',
         tag: 'playlist',
       }));
-      return this.buildFolder('library-local-playlists', 'Playlists', items, offset, limit);
+      return this.buildFolder('library-local-playlists', 'Playlists', items, offset, limit, total, true);
     }
 
     if (normalized.startsWith('library:album:')) {
@@ -1328,7 +1365,14 @@ export class LocalLibraryProvider {
   private async rescanStorage(storageId: string, relRoot: string): Promise<void> {
     const absRoot = path.join(this.baseDir, relRoot);
     try {
-      await fsp.readdir(absRoot);
+      const entries = await fsp.readdir(absRoot);
+      const isBare = entries.every((name) => name.startsWith('.'));
+      if (isBare && storageId !== 'local' && !(await isMountPoint(absRoot))) {
+        // The directory is created before the share is mounted into it, so a mount that failed
+        // reads as an empty folder rather than as an error.
+        this.log.warn('storage not mounted; keeping its existing index', { storageId, relRoot });
+        return;
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       this.log.warn('storage unreachable; keeping its existing index', {
@@ -1340,7 +1384,8 @@ export class LocalLibraryProvider {
     }
 
     const seen = new Set<string>();
-    const reachable = await this.scanStorage(storageId, relRoot, seen);
+    const unreadableDirs: string[] = [];
+    const reachable = await this.scanStorage(storageId, relRoot, seen, unreadableDirs);
     if (!reachable) {
       this.log.warn('storage became unreadable mid-scan; keeping its existing index', {
         storageId,
@@ -1348,7 +1393,10 @@ export class LocalLibraryProvider {
       return;
     }
 
-    const removed = this.store.deleteTracksMissingFrom(storageId, seen);
+    for (const relPath of this.syncedDuringScan) {
+      seen.add(relPath);
+    }
+    const removed = this.store.deleteTracksMissingFrom(storageId, seen, unreadableDirs);
     if (removed > 0) {
       this.log.info('pruned tracks that disappeared from disk', { storageId, removed });
     }
@@ -1357,12 +1405,14 @@ export class LocalLibraryProvider {
   /**
    * Walks one storage, upserting every audio file and recording what it saw in
    * `seen`. Returns false when the root itself could not be read; an unreadable
-   * *sub*directory is logged and skipped without failing the whole walk.
+   * *sub*directory is logged and skipped without failing the whole walk, and noted in
+   * `unreadableDirs` so that the tracks below it are not taken for deleted.
    */
   private async scanStorage(
     storageId: string,
     relRoot: string,
     seen: Set<string>,
+    unreadableDirs: string[],
   ): Promise<boolean> {
     const absRoot = path.join(this.baseDir, relRoot);
     let entries: Dirent[];
@@ -1372,6 +1422,9 @@ export class LocalLibraryProvider {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       this.log.debug('directory unreadable during scan', { relRoot, message });
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        unreadableDirs.push(relRoot);
+      }
       return false;
     }
 
@@ -1379,7 +1432,7 @@ export class LocalLibraryProvider {
       const nextRel = path.join(relRoot, entry.name);
 
       if (entry.isDirectory()) {
-        await this.scanStorage(storageId, nextRel, seen);
+        await this.scanStorage(storageId, nextRel, seen, unreadableDirs);
         continue;
       }
 
@@ -1627,7 +1680,9 @@ export class LocalLibraryProvider {
     }
 
     try {
-      const response = await fetch(coverUrl);
+      const response = await fetch(coverUrl, {
+        signal: AbortSignal.timeout(REMOTE_ART_TIMEOUT_MS),
+      });
       if (!response.ok) {
         if (response.status === 404) {
           this.coverLookupCache.set(cacheKey, null);
@@ -1684,7 +1739,12 @@ export class LocalLibraryProvider {
     }
     this.artistArtRunning = true;
     try {
-      const pending = this.store.listArtistsWithoutCover(ARTIST_ART_MAX_PER_SCAN);
+      // Known misses come back from the store every time, in the same order. Without asking for
+      // that many more, fifty artists nobody has a picture of would block all the others.
+      const pending = this.store
+        .listArtistsWithoutCover(ARTIST_ART_MAX_PER_SCAN + this.artistArtMisses.size)
+        .filter((entry) => !this.artistArtMisses.has(`${entry.storage_id}::${entry.name.toLowerCase()}`))
+        .slice(0, ARTIST_ART_MAX_PER_SCAN);
       if (pending.length === 0) {
         return;
       }
@@ -1695,17 +1755,33 @@ export class LocalLibraryProvider {
         // A negative result is remembered for the process lifetime, so repeated
         // scans don't re-ask MusicBrainz about artists it has no picture for.
         const cacheKey = `${entry.storage_id}::${entry.name.toLowerCase()}`;
-        if (this.artistArtMisses.has(cacheKey)) {
-          continue;
-        }
 
         // Prefer a real artist folder. A flat layout has none — the album sits
         // directly at the storage root — so the picture goes beside the album
         // instead. Only safe because such a folder holds one artist by
         // definition: if it had an artist folder we would not be here.
         const artistDir = this.resolveArtistDir(entry.rel_path) ?? path.dirname(entry.rel_path);
-        if (!artistDir || artistDir === '.') {
+        // Loose files at the storage root share one folder between all their artists.
+        if (!artistDir || artistDir === '.' || artistDir === this.getStorageRootRelativePath(entry.storage_id)) {
           this.artistArtMisses.add(cacheKey);
+          continue;
+        }
+
+        // A picture already there belongs to someone else in this folder, or was put there by the
+        // user. Writing over it would change their face and lose the user's file.
+        const existing = await this.findArtistImage(artistDir);
+        if (existing) {
+          if (normalizeMetaText(path.basename(artistDir)) === normalizeMetaText(entry.name)) {
+            this.store.upsertArtistCover({
+              storageId: entry.storage_id,
+              name: entry.name,
+              cover: existing.name,
+              relPath: artistDir,
+              mtime: existing.mtime,
+            });
+          } else {
+            this.artistArtMisses.add(cacheKey);
+          }
           continue;
         }
 
@@ -1758,6 +1834,17 @@ export class LocalLibraryProvider {
     return segments.length >= minSegments ? artistRelDir : null;
   }
 
+  /** The artist picture already stored in a folder, if there is one. */
+  private async findArtistImage(artistRelDir: string): Promise<{ name: string; mtime: number } | null> {
+    for (const name of ARTIST_COVER_CANDIDATES) {
+      const stat = await fsp.stat(path.join(this.baseDir, artistRelDir, name)).catch(() => null);
+      if (stat?.isFile()) {
+        return { name, mtime: Math.floor(stat.mtimeMs) };
+      }
+    }
+    return null;
+  }
+
   /** Resolves an artist to a Commons image and writes it as `artist.<ext>`. */
   private async fetchAndStoreArtistImage(
     artist: string,
@@ -1777,7 +1864,10 @@ export class LocalLibraryProvider {
     }
 
     const url = buildCommonsThumbUrl(commonsFile, ARTIST_ART_SIZE);
-    const response = await fetch(url, { headers: { 'User-Agent': MUSICBRAINZ_USER_AGENT } });
+    const response = await fetch(url, {
+      headers: { 'User-Agent': MUSICBRAINZ_USER_AGENT },
+      signal: AbortSignal.timeout(REMOTE_ART_TIMEOUT_MS),
+    });
     if (!response.ok) {
       this.log.debug('artist art download failed', { artist, status: response.status });
       return null;
@@ -1800,7 +1890,10 @@ export class LocalLibraryProvider {
     await this.waitForMusicBrainzRateLimit();
     const query = `artist:"${escapeMusicBrainzQuery(artist)}"`;
     const url = `${MUSICBRAINZ_ARTIST_ENDPOINT}?query=${encodeURIComponent(query)}&fmt=json&limit=1`;
-    const response = await fetch(url, { headers: { 'User-Agent': MUSICBRAINZ_USER_AGENT } });
+    const response = await fetch(url, {
+      headers: { 'User-Agent': MUSICBRAINZ_USER_AGENT },
+      signal: AbortSignal.timeout(REMOTE_ART_TIMEOUT_MS),
+    });
     if (!response.ok) {
       return null;
     }
@@ -1819,7 +1912,10 @@ export class LocalLibraryProvider {
   private async lookupWikidataIdForArtist(mbid: string): Promise<string | null> {
     await this.waitForMusicBrainzRateLimit();
     const url = `${MUSICBRAINZ_ARTIST_ENDPOINT.replace(/\/$/, '')}/${encodeURIComponent(mbid)}?inc=url-rels&fmt=json`;
-    const response = await fetch(url, { headers: { 'User-Agent': MUSICBRAINZ_USER_AGENT } });
+    const response = await fetch(url, {
+      headers: { 'User-Agent': MUSICBRAINZ_USER_AGENT },
+      signal: AbortSignal.timeout(REMOTE_ART_TIMEOUT_MS),
+    });
     if (!response.ok) {
       return null;
     }
@@ -1838,7 +1934,10 @@ export class LocalLibraryProvider {
   /** The P18 ("image") claim on a Wikidata entity, as a Commons filename. */
   private async lookupWikidataImage(wikidataId: string): Promise<string | null> {
     const url = `${WIKIDATA_CLAIMS_ENDPOINT}?action=wbgetclaims&entity=${encodeURIComponent(wikidataId)}&property=P18&format=json`;
-    const response = await fetch(url, { headers: { 'User-Agent': MUSICBRAINZ_USER_AGENT } });
+    const response = await fetch(url, {
+      headers: { 'User-Agent': MUSICBRAINZ_USER_AGENT },
+      signal: AbortSignal.timeout(REMOTE_ART_TIMEOUT_MS),
+    });
     if (!response.ok) {
       return null;
     }
@@ -1861,6 +1960,7 @@ export class LocalLibraryProvider {
           'User-Agent': MUSICBRAINZ_USER_AGENT,
           Accept: 'application/json',
         },
+        signal: AbortSignal.timeout(REMOTE_ART_TIMEOUT_MS),
       });
       if (!response.ok) {
         return null;
@@ -1928,17 +2028,25 @@ export class LocalLibraryProvider {
   private async deleteAudioFiles(rows: TrackFileRow[]): Promise<{ deletedFiles: number; missingFiles: number }> {
     let deletedFiles = 0;
     let missingFiles = 0;
+    const gone: string[] = [];
 
     for (const row of rows) {
       const filePath = this.resolveSafeLibraryPath(row.rel_path);
       try {
         await fsp.unlink(filePath);
         deletedFiles += 1;
+        gone.push(row.rel_path);
       } catch (err) {
         const code = (err as NodeJS.ErrnoException)?.code;
         if (code === 'ENOENT') {
           missingFiles += 1;
+          gone.push(row.rel_path);
           continue;
+        }
+        // The caller drops its rows only on success, so the files that did go are taken out of
+        // the index here. Otherwise half an album stays listed and refuses to play.
+        for (const relPath of gone) {
+          this.queuePathSync(relPath);
         }
         throw err;
       }
@@ -2046,17 +2154,22 @@ export class LocalLibraryProvider {
     if (id.startsWith('library:')) {
       const folder = await this.getMediaFolder(id, 0, 1000);
       const tracks = folder?.items?.filter((item) => item.type === FILE_TYPE_FILE) ?? [];
-      return tracks.map((item) => ({
-        playlist_id: 0,
-        position: 0,
-        audiopath: item.audiopath ?? item.id ?? '',
-        title: item.name ?? item.title ?? null,
-        artist: item.artist ?? null,
-        album: item.album ?? null,
-        duration: typeof item.duration === 'number' ? Math.round(item.duration) : null,
-        cover: null,
-        rel_path: null,
-      }));
+      return tracks.map((item) => {
+        const audiopath = item.audiopath ?? item.id ?? '';
+        // The listing carries a finished cover URL; a playlist row stores the file behind it.
+        const stored = this.store.findByAudiopath(audiopath);
+        return {
+          playlist_id: 0,
+          position: 0,
+          audiopath,
+          title: item.name ?? item.title ?? null,
+          artist: item.artist ?? null,
+          album: item.album ?? null,
+          duration: typeof item.duration === 'number' ? Math.round(item.duration) : null,
+          cover: stored?.cover ?? null,
+          rel_path: stored?.rel_path ?? null,
+        };
+      });
     }
 
     return [];
@@ -2420,6 +2533,12 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): 
     }, timeoutMs);
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/** Whether something is mounted at this directory: a mount has another device than its parent. */
+async function isMountPoint(dir: string): Promise<boolean> {
+  const [own, parent] = await Promise.all([fsp.stat(dir), fsp.stat(path.dirname(dir))]);
+  return own.dev !== parent.dev;
 }
 
 async function fileExists(filePath: string): Promise<boolean> {

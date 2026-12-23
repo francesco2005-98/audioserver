@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import type { IncomingMessage } from 'node:http';
 import path from 'node:path';
 import {
@@ -65,7 +65,13 @@ export function extractSessionId(req: IncomingMessage): string | undefined {
 export class AdminSessionStore {
   private readonly sessions = new Map<string, AdminServerSession>();
 
-  constructor() {
+  /**
+   * `isAccountValid` is asked on every request, so a session ends with the account behind it:
+   * deleting or demoting a user, or restoring a config without them, takes effect at once
+   * instead of when the session expires. Sessions the Miniserver vouched for are exempt, since
+   * those people need no account here.
+   */
+  constructor(private readonly isAccountValid?: (username: string) => boolean) {
     this.load();
   }
 
@@ -89,8 +95,13 @@ export class AdminSessionStore {
 
   /** Best-effort persist so a restart doesn't invalidate active sessions. */
   private persist(): void {
+    // Each id in this file is a working admin credential, so only the owner may read it. A new
+    // file renamed into place, because `mode` is ignored for a file that already exists.
+    const tmpPath = `${SESSIONS_PATH}.${process.pid}.tmp`;
     try {
-      writeFileSync(SESSIONS_PATH, JSON.stringify([...this.sessions.values()]));
+      rmSync(tmpPath, { force: true });
+      writeFileSync(tmpPath, JSON.stringify([...this.sessions.values()]), { mode: 0o600 });
+      renameSync(tmpPath, SESSIONS_PATH);
     } catch {
       // Non-fatal: a login still works this run, it just won't survive a restart.
     }
@@ -118,10 +129,26 @@ export class AdminSessionStore {
       this.persist();
       return null;
     }
+    if (session.source !== 'loxone' && this.isAccountValid && !this.isAccountValid(session.username)) {
+      return null;
+    }
     return session;
   }
 
-  public create(username: string): AdminServerSession {
+  /** Ends every session of a user, except the one `keep` was made with, if given. */
+  public revokeUser(username: string, keep?: IncomingMessage): void {
+    const keepId = keep ? extractSessionId(keep) : undefined;
+    let changed = false;
+    for (const [id, session] of this.sessions.entries()) {
+      if (session.username === username && id !== keepId) {
+        this.sessions.delete(id);
+        changed = true;
+      }
+    }
+    if (changed) this.persist();
+  }
+
+  public create(username: string, source: 'local' | 'loxone' = 'local'): AdminServerSession {
     this.cleanupExpired();
     const now = Date.now();
     const session: AdminServerSession = {
@@ -129,6 +156,7 @@ export class AdminSessionStore {
       username,
       createdAt: now,
       expiresAt: now + SESSION_TTL_MS,
+      source,
     };
     this.sessions.set(session.id, session);
     this.persist();
@@ -177,7 +205,7 @@ export function isPublicAdminApiRoute(pathname: string, method: string): boolean
   if (pathname === '/auth/login' && method === 'POST') return true;
   if (pathname === '/auth/logout' && method === 'POST') return true;
   if (pathname === '/auth/me' && method === 'GET') return true;
-  if (/^\/spotify\/auth\/callback/.test(pathname)) return true;
+  if (pathname === '/spotify/auth/callback') return true;
   // Read-only list of peer audioservers (LAN-local, low-sensitivity) — the
   // player reads this to discover/switch servers without an admin login.
   if (pathname === '/audioservers' && method === 'GET') return true;

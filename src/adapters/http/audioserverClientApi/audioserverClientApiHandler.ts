@@ -761,16 +761,16 @@ export class AudioserverClientApiHandler {
     const config = this.configPort.getConfig();
     const zone = config.zones.find(
       (candidate) =>
-        candidate.inputs?.beoremote?.enabled !== false &&
+        // Switched on, not merely never mentioned: every room with a satellite would otherwise
+        // send its device a remote whose menu and keys the server then refuses.
+        candidate.inputs?.beoremote?.enabled === true &&
         this.deviceClaimedBy(candidate, candidate.inputs?.beoremote?.deviceId, device.deviceId),
     );
     const legacy = device.beoremote;
 
     // The device entry is still read for an installation configured before rooms could claim a
     // remote; nothing writes it any more.
-    // A room that claimed this remote but switched it off is not driving anything.
-    const claimed = zone?.inputs?.beoremote?.enabled === false ? undefined : zone?.id;
-    const zoneId = claimed ?? (legacy?.enabled === true ? legacy.zoneId : undefined);
+    const zoneId = zone?.id ?? (legacy?.enabled === true ? legacy.zoneId : undefined);
     if (typeof zoneId !== 'number') {
       return undefined;
     }

@@ -8,6 +8,8 @@ import {
 import type { EnginePort, EngineSessionStats } from '@/ports/EnginePort';
 import type { SessionKey } from '@/ports/types/SessionKey';
 
+type ProfileMap = Map<OutputProfile, AudioSession>;
+
 export class AudioStreamEngine {
   private readonly log = createLogger('Audio', 'Engine');
   // Keyed by SessionKey. For zone playback the key IS the zoneId; a non-zone
@@ -16,11 +18,16 @@ export class AudioStreamEngine {
   private readonly sessions = new Map<SessionKey, Map<OutputProfile, AudioSession>>();
   // Keyed by profileMap (not session key) so a handoff/replace can put a reason
   // on the *outgoing* map without overwriting state for the incoming map under
-  // the same key. Each session's onTerminated callback reads + deletes its
-  // own entry, so the Map stays bounded.
-  private readonly stopReasonByProfileMap = new Map<Map<OutputProfile, AudioSession>, string>();
+  // the same key. Weak, because only a map that is still current reads its
+  // entry back; a stopped or replaced one never does.
+  private readonly stopReasonByProfileMap = new WeakMap<ProfileMap, string>();
   private readonly outputSettings = audioOutputSettings;
   private readonly handoffTokens = new Map<SessionKey, string>();
+  /**
+   * Sessions a pending handoff keeps playing until their replacement delivers, keyed by that
+   * replacement. They are no longer in `sessions`, so this is the only way to still reach them.
+   */
+  private readonly outgoing = new Map<SessionKey, Map<ProfileMap, ProfileMap>>();
 
   /**
    * Snapshot the crossfade-enabled flag each session-start. When the system-wide
@@ -61,18 +68,7 @@ export class AudioStreamEngine {
     const crossfadeEnabled = this.isCrossfadeEnabled();
     profiles.forEach((profile) => {
       const session = new AudioSession(zoneId, source, profile, () => {
-        profileMap.delete(profile);
-        const currentMap = this.sessions.get(zoneId);
-        if (currentMap !== profileMap) {
-          return;
-        }
-        if (profileMap.size === 0) {
-          const stats = session.getStats();
-          const stopReason = this.stopReasonByProfileMap.get(profileMap);
-          this.stopReasonByProfileMap.delete(profileMap);
-          this.sessions.delete(zoneId);
-          this.onSessionTerminated?.(zoneId, stats, stopReason);
-        }
+        this.handleSessionTerminated(zoneId, profileMap, profile, session);
       }, effectiveOutput, equalizerBands, crossfadeEnabled, this.onPcmFrame);
       profileMap.set(profile, session);
       session.start();
@@ -80,6 +76,56 @@ export class AudioStreamEngine {
     });
     if (profileMap.size > 0) {
       this.sessions.set(zoneId, profileMap);
+    }
+  }
+
+  private handleSessionTerminated(
+    zoneId: SessionKey,
+    profileMap: ProfileMap,
+    profile: OutputProfile,
+    session: AudioSession,
+  ): void {
+    profileMap.delete(profile);
+    if (this.sessions.get(zoneId) !== profileMap || profileMap.size > 0) {
+      return;
+    }
+    if (this.restoreOutgoing(zoneId, profileMap)) {
+      // The replacement died before it delivered anything. What it was to replace is still playing,
+      // so the zone has not stopped.
+      return;
+    }
+    const stats = session.getStats();
+    const stopReason = this.stopReasonByProfileMap.get(profileMap);
+    this.sessions.delete(zoneId);
+    this.onSessionTerminated?.(zoneId, stats, stopReason);
+  }
+
+  /** Put the session a failed handoff was to replace back in charge, if it is still running. */
+  private restoreOutgoing(zoneId: SessionKey, incoming: ProfileMap): boolean {
+    const existing = this.takeOutgoing(zoneId, incoming);
+    if (!existing || existing.size === 0) {
+      return false;
+    }
+    this.sessions.set(zoneId, existing);
+    return true;
+  }
+
+  private takeOutgoing(zoneId: SessionKey, incoming: ProfileMap): ProfileMap | null {
+    const pending = this.outgoing.get(zoneId);
+    const existing = pending?.get(incoming) ?? null;
+    pending?.delete(incoming);
+    if (pending?.size === 0) {
+      this.outgoing.delete(zoneId);
+    }
+    return existing;
+  }
+
+  /** Stop the session a handoff was to replace, now that nothing needs it any more. */
+  private retireOutgoing(zoneId: SessionKey, incoming: ProfileMap): void {
+    const existing = this.takeOutgoing(zoneId, incoming);
+    if (existing && this.sessions.get(zoneId) !== existing) {
+      this.stopReasonByProfileMap.set(existing, 'switch');
+      existing.forEach((session) => session.stop(true));
     }
   }
 
@@ -99,18 +145,7 @@ export class AudioStreamEngine {
     const crossfadeEnabled = this.isCrossfadeEnabled();
     profiles.forEach((profile) => {
       const session = new AudioSession(zoneId, source, profile, () => {
-        profileMap.delete(profile);
-        const currentMap = this.sessions.get(zoneId);
-        if (currentMap !== profileMap) {
-          return;
-        }
-        if (profileMap.size === 0) {
-          const stats = session.getStats();
-          const stopReason = this.stopReasonByProfileMap.get(profileMap);
-          this.stopReasonByProfileMap.delete(profileMap);
-          this.sessions.delete(zoneId);
-          this.onSessionTerminated?.(zoneId, stats, stopReason);
-        }
+        this.handleSessionTerminated(zoneId, profileMap, profile, session);
       }, effectiveOutput, equalizerBands, crossfadeEnabled, this.onPcmFrame);
       profileMap.set(profile, session);
       session.start();
@@ -142,6 +177,11 @@ export class AudioStreamEngine {
       existing.forEach((session) => session.stop(true));
       this.log.info('audio handoff skipped; existing not ready', { zoneId });
     }
+    if (!skipHandoff && existing) {
+      const pending = this.outgoing.get(zoneId) ?? new Map<ProfileMap, ProfileMap>();
+      pending.set(profileMap, existing);
+      this.outgoing.set(zoneId, pending);
+    }
     const timeoutMs = options.timeoutMs ?? 8000;
     void (async () => {
       const ready = await waitSession.waitForFirstChunk(timeoutMs);
@@ -153,10 +193,7 @@ export class AudioStreamEngine {
         // processes, exhausting the upstream segment proxy until playback stalls.)
         // Our own profileMap is the next handoff's `existing`, so that handoff
         // cleans it up. Guard against stopping whatever is active now.
-        if (!skipHandoff && existing && this.sessions.get(zoneId) !== existing) {
-          this.stopReasonByProfileMap.set(existing, 'switch');
-          existing.forEach((session) => session.stop(true));
-        }
+        this.retireOutgoing(zoneId, profileMap);
         return;
       }
       if (!ready) {
@@ -166,19 +203,18 @@ export class AudioStreamEngine {
             : 'audio handoff failed; keeping existing session',
           { zoneId, timeoutMs },
         );
-        profileMap.forEach((session) => session.stop());
-        if (!skipHandoff && existing && this.sessions.get(zoneId) === profileMap) {
-          this.sessions.set(zoneId, existing);
+        // Restore first: a session without a process of its own terminates inside stop(), and would
+        // report the zone as stopped. With nothing left to restore that report is the right one.
+        if (this.sessions.get(zoneId) === profileMap) {
+          this.restoreOutgoing(zoneId, profileMap);
         }
+        profileMap.forEach((session) => session.stop());
         if (this.handoffTokens.get(zoneId) === handoffToken) {
           this.handoffTokens.delete(zoneId);
         }
         return;
       }
-      if (!skipHandoff && existing) {
-        this.stopReasonByProfileMap.set(existing, 'switch');
-        existing.forEach((session) => session.stop(true));
-      }
+      this.retireOutgoing(zoneId, profileMap);
       if (this.handoffTokens.get(zoneId) === handoffToken) {
         this.handoffTokens.delete(zoneId);
       }
@@ -191,6 +227,13 @@ export class AudioStreamEngine {
     reason = 'stop',
     options: { discardSubscribers?: boolean } = {},
   ): void {
+    // A handoff still waiting for its first chunk has the previous session playing on. It has to go as
+    // well, and the wait must not find its token valid and carry on as if nothing had happened.
+    this.handoffTokens.delete(zoneId);
+    const pending = this.outgoing.get(zoneId);
+    if (pending) {
+      [...pending.keys()].forEach((incoming) => this.retireOutgoing(zoneId, incoming));
+    }
     const existing = this.sessions.get(zoneId);
     if (!existing) {
       return;

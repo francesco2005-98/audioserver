@@ -49,6 +49,9 @@ import type { WebdavServer } from '@/adapters/webdav/webdavServer';
 import type { DlnaInputService } from '@/adapters/inputs/dlna/dlnaInputService';
 import type { DlnaLineInService } from '@/adapters/inputs/linein/dlnaLineInService';
 
+/** Uploaded alert sounds are the largest thing sent here; the same limit the Loxone port has. */
+const MAX_COMMAND_BODY_BYTES = 64 * 1024 * 1024;
+
 /**
  * What the streaming and websocket transports need: the engine, the ingest registries and the
  * gateways, plus the optional servers an install may or may not be running.
@@ -110,6 +113,8 @@ export class HttpService {
   private server?: http.Server;
   private httpsServer?: https.Server;
   private listener?: net.Server;
+  /** Every open connection, upgraded ones included: Node forgets a socket once it is upgraded. */
+  private readonly sockets = new Set<net.Socket>();
 
   constructor(
     private readonly config: HttpServerConfig,
@@ -225,21 +230,32 @@ export class HttpService {
     // LAN address, and the self-signed certificate is enough for that one hop.
     const listener = createDualProtocolServer(this.server, () => this.httpsServer ?? null);
     this.listener = listener;
-    await new Promise<void>((resolve, reject) => {
-      listener
-        .listen(this.config.port, this.config.host, () => {
-          setConnectGatewayPort(this.config.port);
-          this.log.info('http gateway listening', {
-            port: this.config.port,
-            host: this.config.host,
-          });
-          resolve();
-        })
-        .on('error', reject);
+    listener.on('connection', (socket) => {
+      this.sockets.add(socket);
+      socket.once('close', () => this.sockets.delete(socket));
     });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        listener
+          .listen(this.config.port, this.config.host, () => {
+            setConnectGatewayPort(this.config.port);
+            this.log.info('http gateway listening', {
+              port: this.config.port,
+              host: this.config.host,
+            });
+            resolve();
+          })
+          .on('error', reject);
+      });
+    } catch (error) {
+      // Not running: a later start() has to try again rather than find a server and return.
+      this.listener = undefined;
+      this.server = undefined;
+      throw error;
+    }
 
     // Generating a certificate takes a while on a small board. HTTP serves meanwhile.
-    void loadOrGenerateSelfSignedTls().then((tls) => {
+    const startHttps = (tls: Awaited<ReturnType<typeof loadOrGenerateSelfSignedTls>>): void => {
       if (!tls || !this.server || this.listener !== listener) {
         return;
       }
@@ -252,7 +268,14 @@ export class HttpService {
       this.attachEventsSocket(httpsServer as unknown as http.Server);
       this.httpsServer = httpsServer;
       this.log.info('https gateway ready', { port: this.config.port });
-    });
+    };
+    void loadOrGenerateSelfSignedTls()
+      .then(startHttps)
+      .catch((error) => {
+        this.log.warn('https gateway unavailable; serving http only', {
+          message: error instanceof Error ? error.message : String(error),
+        });
+      });
   }
 
   public async stop(): Promise<void> {
@@ -274,11 +297,17 @@ export class HttpService {
       // socket (and any admin UI events stream); clients simply reconnect after.
       server?.closeAllConnections?.();
       httpsServer?.closeAllConnections?.();
+      // That leaves out upgraded sockets and ones that have not sent a byte yet, and close()
+      // waits for those as well.
+      for (const socket of this.sockets) {
+        socket.destroy();
+      }
     });
     server?.close();
     httpsServer?.close();
     this.sendspin.close();
-    this.snapcast.close();
+    // Not the Snapcast core: it outlives this service, and once closed it refuses every further
+    // WebSocket. Its clients are gone with their sockets.
   }
 
   /** Attach or detach the Loxone command engine at runtime. With it attached, the
@@ -331,6 +360,12 @@ export class HttpService {
     loxonePairingMonitor.command('gateway', req.socket.remoteAddress ?? null, command);
     try {
       const body = await this.readRequestBody(req);
+      if (body === null) {
+        // Closed, because the rest of the body is still on its way.
+        res.writeHead(413, { 'Content-Type': 'application/json', Connection: 'close' });
+        res.end(JSON.stringify({ error: 'payload-too-large' }), () => req.destroy());
+        return;
+      }
       const response = await this.loxoneProcessor.execute(command, body);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(response);
@@ -344,13 +379,27 @@ export class HttpService {
     }
   }
 
-  private async readRequestBody(req: IncomingMessage): Promise<Buffer | undefined> {
-    if (req.method === 'GET' || req.method === 'HEAD') return undefined;
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    }
-    return chunks.length > 0 ? Buffer.concat(chunks) : undefined;
+  /** The request's body, undefined without one, or null when it is larger than allowed. */
+  private readRequestBody(req: IncomingMessage): Promise<Buffer | null | undefined> {
+    if (req.method === 'GET' || req.method === 'HEAD') return Promise.resolve(undefined);
+    return new Promise((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      const onData = (chunk: Buffer): void => {
+        size += chunk.length;
+        if (size > MAX_COMMAND_BODY_BYTES) {
+          req.off('data', onData);
+          req.pause();
+          resolve(null);
+          return;
+        }
+        chunks.push(chunk);
+      };
+      req.on('data', onData);
+      req.once('end', () => resolve(chunks.length > 0 ? Buffer.concat(chunks) : undefined));
+      req.once('error', reject);
+      req.once('close', () => reject(new Error('request aborted')));
+    });
   }
 
   private async handleRequest(
@@ -564,7 +613,10 @@ export class HttpService {
         'Access-Control-Allow-Methods',
         'GET,POST,PUT,PATCH,DELETE,OPTIONS',
       );
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, X-Audioserver-Client-Id, If-None-Match',
+      );
     }
     res.setHeader('Cache-Control', 'no-cache');
   }

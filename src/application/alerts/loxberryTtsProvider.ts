@@ -70,6 +70,8 @@ export class LoxBerryTtsProvider implements TtsProvider {
     const client = await connectAsync(resolveBrokerUrl(this.config), this.buildMqttOptions(timeoutMs));
     try {
       const responsePromise = waitForResponse(client, responseTopic, corr, timeoutMs);
+      // Awaited last. When subscribing or publishing fails first, nobody is left to take its timeout.
+      responsePromise.catch(() => undefined);
       await client.subscribeAsync(responseTopic, { qos: 0 });
       await client.publishAsync(
         requestTopic,
@@ -99,7 +101,9 @@ export class LoxBerryTtsProvider implements TtsProvider {
       password: password || undefined,
       reconnectPeriod: 0,
       connectTimeout: timeoutMs,
-      clientId: `${DEFAULT_CLIENT_ID}-loxberry-tts`.replace(/[^a-zA-Z0-9_-]/g, '-'),
+      // Unique per request: a broker drops the first of two connections that share an id, which
+      // killed the first of two announcements made at the same time.
+      clientId: `${DEFAULT_CLIENT_ID}-loxberry-tts-${randomUUID().slice(0, 8)}`,
     };
   }
 

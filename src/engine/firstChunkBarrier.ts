@@ -73,6 +73,11 @@ export class FirstChunkBarrier {
     if (this.resolve) {
       this.resolve(false);
     }
+    // Stopped between a restart's teardown and its next arm(): nobody else will answer these waiters.
+    if (this.chainedResolve) {
+      this.chainedResolve(false);
+      this.chainedResolve = null;
+    }
     this.resolve = null;
     this.promise = null;
   }

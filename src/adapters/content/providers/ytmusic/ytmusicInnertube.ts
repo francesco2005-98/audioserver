@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 
 const YTM_API_KEY = 'AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30';
+const REQUEST_TIMEOUT_MS = 15_000;
 const YTM_ORIGIN = 'https://music.youtube.com';
 
 export type YtMusicInnertubeClientOptions = {
@@ -155,6 +156,7 @@ export async function ytmBrowse(
       accept: '*/*',
     },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
 
   const text = await res.text();

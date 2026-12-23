@@ -3,6 +3,10 @@ import { createLogger } from '@/shared/logging/logger';
 
 const log = createLogger('Zones', 'FadeController');
 
+const FADE_INTERVAL_MS = 2000;
+/** How many steps a ramp waits for the volume to come back after something else set it. */
+const FADE_HOLD_STEPS = 30;
+
 export interface FadeOptions {
   fade?: boolean;
   fadeDurationMs?: number;
@@ -114,7 +118,7 @@ class FadeController {
 
   public async fadeIn(zoneId: number, durationMs: number): Promise<void> {
     const target = this.fadeTarget(zoneId);
-    const intervalMs = 2000;
+    const intervalMs = FADE_INTERVAL_MS;
     const steps = Math.max(1, Math.round(durationMs / intervalMs));
     const floatDelta = target / steps;
     let step = 0;
@@ -127,10 +131,34 @@ class FadeController {
       this.primed.delete(zoneId);
     }
 
+    let hasPlayed = false;
+    let held = 0;
+    let lastSet: number | undefined;
     const interval = setInterval(() => {
+      const state = this.zones.getZoneState?.(zoneId);
+      hasPlayed ||= state?.mode === 'play';
+      if (hasPlayed && state?.mode === 'stop') {
+        log.info('fade-in ended early; zone was stopped', { zoneId });
+        this.cancel(zoneId);
+        return;
+      }
+      if (state && lastSet !== undefined && state.volume !== lastSet) {
+        // The volume is no longer the one this ramp set. Either somebody turned the room up or down,
+        // and the next step would put it straight back — or an alert is on, which has a volume of
+        // its own and hands the old one back when it is over. Hold, and give up if it stays so.
+        held += 1;
+        if (held >= FADE_HOLD_STEPS) {
+          log.info('fade-in ended early; volume was changed', { zoneId });
+          this.cancel(zoneId);
+        }
+        return;
+      }
+      held = 0;
       step += 1;
       const next = Math.min(target, Math.round(floatDelta * step));
       this.zones.handleCommand(zoneId, 'volume_set', String(next));
+      // Read back rather than remembered: the zone rounds to its volume step and caps at its maximum.
+      lastSet = this.zones.getZoneState?.(zoneId)?.volume;
       if (step >= steps) {
         clearInterval(interval);
         this.active.delete(zoneId);

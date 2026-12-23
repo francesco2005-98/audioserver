@@ -99,6 +99,8 @@ export async function fetchUpstreamJson(url: string, redirects = 0): Promise<unk
         response.on('data', (chunk) => {
           body += chunk;
         });
+        // Cut off mid-body, a response ends with an error and without 'end'.
+        response.on('error', (err) => rejectOuter(new UpstreamHttpError(err.message, 0, null)));
         response.on('end', () => {
           try {
             resolveOuter(JSON.parse(body));

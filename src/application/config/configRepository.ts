@@ -23,7 +23,12 @@ export class ConfigRepository {
 
   constructor(private readonly storage: StoragePort) {}
 
+  /** Waits for updates in progress: a reload between a change and its save would drop the change. */
   public async load(): Promise<AudioServerConfig> {
+    return this.withUpdateLock(() => this.loadUnlocked());
+  }
+
+  private async loadUnlocked(): Promise<AudioServerConfig> {
     const fallback = defaultConfig();
     const loaded = await this.storage.readJson<AudioServerConfig | null>(
       CONFIG_PATH,
@@ -79,7 +84,7 @@ export class ConfigRepository {
   ): Promise<AudioServerConfig> {
     return this.withUpdateLock(async () => {
       if (!this.config) {
-        await this.load();
+        await this.loadUnlocked();
       }
 
       await mutator(this.config!);

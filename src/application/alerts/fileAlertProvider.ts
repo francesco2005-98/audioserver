@@ -1,18 +1,25 @@
 import path from 'node:path';
-import { ALERT_FILE_MAP } from '@/application/alerts/alertFileManager';
+import { alertFilename } from '@/application/alerts/alertFileManager';
 import { probeAlertDurationSeconds } from '@/application/alerts/alertClipDuration';
 import type { AlertMediaResource } from '@/application/alerts/types';
 
 const ALERTS_DIR = path.resolve(process.cwd(), 'public', 'alerts');
+/** Names the API and the Loxone routes also accept for a sound that is filed under another id. */
+const ALERT_TYPE_ALIASES = new Map([
+  ['fire', 'firealarm'],
+  ['alarmclock', 'buzzer'],
+  ['alarm-clock', 'buzzer'],
+]);
 const LOOPING_ALERT_TYPES = new Set(['alarm', 'firealarm']);
 
 export class FileAlertProvider {
   public async resolve(type: string): Promise<AlertMediaResource | undefined> {
-    const filename = ALERT_FILE_MAP[type];
+    const id = ALERT_TYPE_ALIASES.get(type) ?? type;
+    const filename = alertFilename(id);
     if (!filename) {
       return undefined;
     }
-    const shouldLoop = LOOPING_ALERT_TYPES.has(type.toLowerCase());
+    const shouldLoop = LOOPING_ALERT_TYPES.has(id.toLowerCase());
     return this.buildResource(filename, type, shouldLoop);
   }
 
@@ -63,7 +70,7 @@ export class FileAlertProvider {
       }
     });
     const abs = path.resolve(ALERTS_DIR, ...parts);
-    if (!abs.startsWith(ALERTS_DIR)) {
+    if (!abs.startsWith(ALERTS_DIR + path.sep)) {
       return undefined;
     }
     return probeAlertDurationSeconds(abs);

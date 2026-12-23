@@ -1,4 +1,6 @@
 import type { LoxoneHttpConfig } from '@/config/loxone';
+import type { HandlerFn } from '@/adapters/loxone/commands/types';
+import { buildEmptyResponse } from '@/adapters/loxone/commands/responses';
 import type { NotifierPort } from '@/ports/NotifierPort';
 import { LoxoneRouter } from '@/adapters/loxone/commands/router/loxoneRouter';
 import { createSecureHandlers } from '@/adapters/loxone/commands/handlers/secureHandlers';
@@ -74,6 +76,7 @@ export function registerRoutes(
     dependencies.contentManager,
     dependencies.configPort,
     dependencies.fadeController,
+    (state) => dependencies.loxoneNotifier.projectForLoxone(state),
   );
   const alertHandlers = createAlertHandlers(dependencies.alerts);
   const groupHandlers = createGroupHandlers(
@@ -95,6 +98,20 @@ export function registerRoutes(
     dependencies.contentManager,
     dependencies.loxoneNotifier,
   );
+  // These are accepted with and without `cfg/`, but the handlers read the zone from a fixed
+  // position, so the longer form used to address zone 0.
+  const zoneRoute = (expression: RegExp, handler: HandlerFn): void => {
+    router.registerRegex('audio', expression, (command, payload) => {
+      const short = command.replace(/^audio\/cfg\/(?=\d+\/)/, 'audio/');
+      return short === command
+        ? handler(command, payload)
+        : Promise.resolve(handler(short, payload)).then((result) => ({
+            ...(result ?? buildEmptyResponse(command)),
+            command,
+          }));
+    });
+  };
+
   router.registerPrefix('secure', 'secure/info/pairing', secure.infoPairing);
   router.registerPrefix('secure', 'secure/hello', secure.hello);
   router.registerPrefix('secure', 'secure/authenticate', secure.authenticate);
@@ -157,32 +174,20 @@ export function registerRoutes(
   router.registerPrefix('audio', 'audio/cfg/servicecfg/delete', configHandlers.serviceCfgDelete);
   router.registerPrefix('audio', 'audio/cfg/upload/audioupload/add/', alertHandlers.audioCfgUploadAudiouploadAdd);
 
-  router.registerRegex('audio', /^audio\/(?:cfg\/)?\d+\/status\/?$/, zoneHandlers.audioGetStatus);
-  router.registerRegex(
-    'audio',
-    /^audio\/(?:cfg\/)?\d+\/getqueue(?:\/\d+\/\d+(?:\/\d+)?)?\/?$/,
-    zoneHandlers.audioCfgGetQueue,
-  );
-  router.registerRegex(
-    'audio',
-    /^audio\/(?:cfg\/)?\d+\/recent(?:\/(?:\d+|clear))?\/?$/,
-    zoneHandlers.audioRecent,
-  );
-  router.registerRegex('audio', /^audio\/(?:cfg\/)?\d+\/serviceplay\/.+$/, zoneHandlers.audioServicePlay);
-  router.registerRegex('audio', /^audio\/(?:cfg\/)?\d+\/playlist\/play\/.+$/, zoneHandlers.audioPlaylistPlay);
-  router.registerRegex('audio', /^audio\/(?:cfg\/)?\d+\/library\/play\/.+$/, zoneHandlers.audioLibraryPlay);
-  router.registerRegex('audio', /^audio\/(?:cfg\/)?\d+\/roomfav\/play\//, zoneHandlers.audioFavoritePlay);
-  router.registerRegex('audio', /^audio\/(?:cfg\/)?\d+\/roomfav\/plus\/?$/, zoneHandlers.audioRoomFavPlus);
-  router.registerRegex('audio', /^audio\/(?:cfg\/)?\d+\/playurl\/.+$/, zoneHandlers.audioPlayUrl);
-  router.registerRegex('audio', /^audio\/(?:cfg\/)?\d+\/equalizersettings\/[^/]+\/?$/, zoneHandlers.audioEqualizerSettings);
-  router.registerRegex('audio', /^audio\/(?:cfg\/)?\d+\/linein(?:\/.*)?$/, inputHandlers.audioLineIn);
+  zoneRoute(/^audio\/(?:cfg\/)?\d+\/status\/?$/, zoneHandlers.audioGetStatus);
+  zoneRoute(/^audio\/(?:cfg\/)?\d+\/getqueue(?:\/\d+\/\d+(?:\/\d+)?)?\/?$/, zoneHandlers.audioCfgGetQueue);
+  zoneRoute(/^audio\/(?:cfg\/)?\d+\/recent(?:\/(?:\d+|clear))?\/?$/, zoneHandlers.audioRecent);
+  zoneRoute(/^audio\/(?:cfg\/)?\d+\/serviceplay\/.+$/, zoneHandlers.audioServicePlay);
+  zoneRoute(/^audio\/(?:cfg\/)?\d+\/playlist\/play\/.+$/, zoneHandlers.audioPlaylistPlay);
+  zoneRoute(/^audio\/(?:cfg\/)?\d+\/library\/play\/.+$/, zoneHandlers.audioLibraryPlay);
+  zoneRoute(/^audio\/(?:cfg\/)?\d+\/roomfav\/play\//, zoneHandlers.audioFavoritePlay);
+  zoneRoute(/^audio\/(?:cfg\/)?\d+\/roomfav\/plus\/?$/, zoneHandlers.audioRoomFavPlus);
+  zoneRoute(/^audio\/(?:cfg\/)?\d+\/playurl\/.+$/, zoneHandlers.audioPlayUrl);
+  zoneRoute(/^audio\/(?:cfg\/)?\d+\/equalizersettings\/[^/]+\/?$/, zoneHandlers.audioEqualizerSettings);
+  zoneRoute(/^audio\/(?:cfg\/)?\d+\/linein(?:\/.*)?$/, inputHandlers.audioLineIn);
 
-  router.registerRegex('audio', /^audio\/(?:cfg\/)?\d+\/tts\/.+\/\d+\/?$/, alertHandlers.audioZoneTts);
-  router.registerRegex(
-    'audio',
-    /^audio\/(?:cfg\/)?\d+\/(?:alarm|firealarm|bell|wecker|buzzer|clock|alarmclock)(?:\/\d+)?\/?$/,
-    alertHandlers.audioZoneAlert,
-  );
+  zoneRoute(/^audio\/(?:cfg\/)?\d+\/tts\/.+\/\d+\/?$/, alertHandlers.audioZoneTts);
+  zoneRoute(/^audio\/(?:cfg\/)?\d+\/(?:alarm|firealarm|bell|wecker|buzzer|clock|alarmclock)(?:\/\d+)?\/?$/, alertHandlers.audioZoneAlert);
 
   router.registerRegex('audio', /^audio\/grouped\/(pause|play|resume|stop)\//, groupHandlers.audioGroupedPlayback);
   router.registerRegex('audio', /^audio\/grouped\/volume\//, groupHandlers.audioGroupedVolume);
@@ -199,24 +204,16 @@ export function registerRoutes(
   // Queue-edit command set (refcode parity). Registered before the generic
   // dynamic command so the queue paths win. Audiopaths/uids may contain `/`
   // and `:`, so these match greedily like serviceplay.
-  router.registerRegex('audio', /^audio\/(?:cfg\/)?\d+\/queue\/play\/.+$/, queueEditHandlers.queuePlay);
-  router.registerRegex(
-    'audio',
-    /^audio\/(?:cfg\/)?\d+\/queue\/move\/.+\/before\/.+$/,
-    queueEditHandlers.queueMove,
-  );
-  router.registerRegex('audio', /^audio\/(?:cfg\/)?\d+\/queue\/remove\/.+$/, queueEditHandlers.queueRemove);
-  router.registerRegex('audio', /^audio\/(?:cfg\/)?\d+\/queue\/clear\/?$/, queueEditHandlers.queueClear);
-  router.registerRegex('audio', /^audio\/(?:cfg\/)?\d+\/queueadd\/.+$/, queueEditHandlers.queueAdd);
-  router.registerRegex('audio', /^audio\/(?:cfg\/)?\d+\/queueinsert\/.+$/, queueEditHandlers.queueInsert);
-  router.registerRegex('audio', /^audio\/(?:cfg\/)?\d+\/queueandplay\/.+$/, queueEditHandlers.queueAndPlay);
-  router.registerRegex('audio', /^audio\/(?:cfg\/)?\d+\/queueremove\/.+$/, queueEditHandlers.queueRemove);
-  router.registerRegex('audio', /^audio\/(?:cfg\/)?\d+\/queueundo\/?$/, queueEditHandlers.queueUndo);
-  router.registerRegex('audio', /^audio\/(?:cfg\/)?\d+\/playlist\/save\/.+$/, queueEditHandlers.playlistSave);
+  zoneRoute(/^audio\/(?:cfg\/)?\d+\/queue\/play\/.+$/, queueEditHandlers.queuePlay);
+  zoneRoute(/^audio\/(?:cfg\/)?\d+\/queue\/move\/.+\/before\/.+$/, queueEditHandlers.queueMove);
+  zoneRoute(/^audio\/(?:cfg\/)?\d+\/queue\/remove\/.+$/, queueEditHandlers.queueRemove);
+  zoneRoute(/^audio\/(?:cfg\/)?\d+\/queue\/clear\/?$/, queueEditHandlers.queueClear);
+  zoneRoute(/^audio\/(?:cfg\/)?\d+\/queueadd\/.+$/, queueEditHandlers.queueAdd);
+  zoneRoute(/^audio\/(?:cfg\/)?\d+\/queueinsert\/.+$/, queueEditHandlers.queueInsert);
+  zoneRoute(/^audio\/(?:cfg\/)?\d+\/queueandplay\/.+$/, queueEditHandlers.queueAndPlay);
+  zoneRoute(/^audio\/(?:cfg\/)?\d+\/queueremove\/.+$/, queueEditHandlers.queueRemove);
+  zoneRoute(/^audio\/(?:cfg\/)?\d+\/queueundo\/?$/, queueEditHandlers.queueUndo);
+  zoneRoute(/^audio\/(?:cfg\/)?\d+\/playlist\/save\/.+$/, queueEditHandlers.playlistSave);
 
-  router.registerRegex(
-    'audio',
-    /^audio\/(?:cfg\/)?\d+\/(on|off|play|pause|resume|position|volume|queueplus|queueminus|repeat|shuffle(?:\/(?:enable|disable|on|off|1|0))?)(?:\/[+-]?\d+)?\/?$/,
-    zoneHandlers.audioDynamicCommand,
-  );
+  zoneRoute(/^audio\/(?:cfg\/)?\d+\/(on|off|play|pause|resume|position|volume|queueplus|queueminus|repeat|shuffle(?:\/(?:enable|disable|on|off|1|0))?)(?:\/[+-]?\d+)?\/?$/, zoneHandlers.audioDynamicCommand);
 }

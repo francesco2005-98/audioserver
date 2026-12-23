@@ -2,6 +2,8 @@ import { gunzipSync } from 'node:zlib';
 
 /** Every tar record is 512 bytes, header included. */
 const BLOCK = 512;
+/** Far beyond any real build, and short of what an archive made to exhaust memory unpacks to. */
+const MAX_UNPACKED_BYTES = 512 * 1024 * 1024;
 const GZIP_MAGIC = [0x1f, 0x8b];
 
 export function looksGzipped(buffer: Buffer): boolean {
@@ -23,7 +25,7 @@ export function looksGzipped(buffer: Buffer): boolean {
  * means the wrong thing was uploaded.
  */
 export function extractSoloistFromArchive(archive: Buffer): Buffer | null {
-  const tar = looksGzipped(archive) ? gunzipSync(archive) : archive;
+  const tar = looksGzipped(archive) ? gunzipSync(archive, { maxOutputLength: MAX_UNPACKED_BYTES }) : archive;
   let offset = 0;
   while (offset + BLOCK <= tar.length) {
     const header = tar.subarray(offset, offset + BLOCK);
@@ -35,11 +37,19 @@ export function extractSoloistFromArchive(archive: Buffer): Buffer | null {
     const prefix = readString(header, 345, 155);
     const fullName = prefix ? `${prefix}/${name}` : name;
     const size = Number.parseInt(readString(header, 124, 12).trim() || '0', 8);
+    // A size that is no size: walking on with it would go backwards, or nowhere.
+    if (!Number.isFinite(size) || size < 0) {
+      return null;
+    }
     const typeFlag = String.fromCharCode(header[156] ?? 0);
     const isFile = typeFlag === '0' || typeFlag === '\0' || header[156] === 0;
 
     const dataStart = offset + BLOCK;
     if (isFile && basename(fullName) === 'soloist') {
+      if (dataStart + size > tar.length) {
+        // An upload cut short. Half a program would still pass for one until it is run.
+        return null;
+      }
       return tar.subarray(dataStart, dataStart + size);
     }
     // Payloads are padded out to the next record boundary.

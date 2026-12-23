@@ -131,7 +131,10 @@ function isAutoDiscoverEnabled(value: boolean | string | undefined): boolean {
 export class DlnaOutput implements ZoneOutput {
   public readonly type = 'dlna';
   private readonly log = createLogger('Output', 'DLNA');
-  private readonly cp: DlnaControlPoint;
+  private readonly cpOptions: ConstructorParameters<typeof DlnaControlPoint>[0];
+  private cp: DlnaControlPoint;
+  /** Bumped by play, pause, stop and dispose; a play waiting on discovery checks it. */
+  private transportEpoch = 0;
   // Per-track identity of the stream currently pushed to the renderer. Rotates each track
   // (session.stream.id), so it dedups the intra-track play() storm without swallowing the
   // next track (whose normalized URL is identical).
@@ -200,14 +203,15 @@ export class DlnaOutput implements ZoneOutput {
       typeof config.controlUrl === 'string' && config.controlUrl.trim().length > 0
         ? config.controlUrl.trim()
         : undefined;
-    this.cp = new DlnaControlPoint({
+    this.cpOptions = {
       host,
       controlUrl,
       autoDiscover,
       deviceName,
       commandTimeoutMs: 2500,
       logger: this.log,
-    });
+    };
+    this.cp = new DlnaControlPoint(this.cpOptions);
     // Ask a *known* renderer what it accepts straight away, so the answer is in before the first track.
     // With only auto-discovery configured we wait for playback to trigger discovery rather than firing
     // SSDP for a capability question; the probe then runs on the first play().
@@ -242,7 +246,12 @@ export class DlnaOutput implements ZoneOutput {
       this.log.debug('DLNA output skipped', { zoneId: this.zoneId, source: session.source });
       return;
     }
+    const epoch = (this.transportEpoch += 1);
     await this.ensureEvents();
+    // Finding the renderer takes seconds; a stop, a pause or a newer play meanwhile wins.
+    if (epoch !== this.transportEpoch) {
+      return;
+    }
     const uri = this.resolveStreamUri(session);
     if (!uri) {
       this.log.warn('no playable URI for session', { zoneId: this.zoneId });
@@ -270,10 +279,34 @@ export class DlnaOutput implements ZoneOutput {
     this.lastPushedBroadcast = this.isBroadcastItem(session);
     const pushedAt = Date.now();
     this.armTransitionGuard();
-    await this.cp.setUri(streamUri, didl);
+    await this.pushUri(streamUri, didl);
     // Not awaited: if the push worked, audio is already on its way and the caller must not wait
     // out the grace window to hear it.
     void this.ensureStreamFetched(streamUri, didl, streamKey, pushedAt);
+  }
+
+  /**
+   * Hand the renderer a stream, and forget its address when it could not be started.
+   *
+   * The control point keeps the endpoints it discovered for good, and a renderer that rebooted
+   * may well serve them on another port or address. Every later command then went to the old one
+   * until the server was restarted. A fresh control point looks the renderer up again. A control
+   * URL entered by hand has nothing to be looked up, so that one stays.
+   */
+  private async pushUri(uri: string, didl: string): Promise<void> {
+    const cp = this.cp;
+    const started = await cp.setUri(uri, didl);
+    if (started !== false || this.disposed || this.cp !== cp || this.cpOptions?.controlUrl) {
+      return;
+    }
+    this.log.info('DLNA renderer could not be started; looking it up again', {
+      zoneId: this.zoneId,
+      zone: this.zoneName,
+    });
+    cp.dispose();
+    this.cp = new DlnaControlPoint(this.cpOptions);
+    this.eventsSubscribed = false;
+    await this.ensureEvents();
   }
 
   /**
@@ -337,7 +370,7 @@ export class DlnaOutput implements ZoneOutput {
       });
       since = Date.now();
       this.armTransitionGuard();
-      await this.cp.setUri(uri, retryDidl);
+      await this.pushUri(uri, retryDidl);
       if (this.currentStreamKey !== streamKey) {
         return;
       }
@@ -426,6 +459,7 @@ export class DlnaOutput implements ZoneOutput {
   }
 
   public async pause(session: PlaybackSession | null): Promise<void> {
+    this.transportEpoch += 1;
     if (!session?.playbackSource) {
       return;
     }
@@ -446,6 +480,7 @@ export class DlnaOutput implements ZoneOutput {
   }
 
   public async stop(session: PlaybackSession | null): Promise<void> {
+    this.transportEpoch += 1;
     if (!session?.playbackSource) {
       return;
     }
@@ -472,6 +507,9 @@ export class DlnaOutput implements ZoneOutput {
     // land in onRemoteRendering — and a replaced instance must never write into the zone it
     // no longer serves (the issue #358 zombie).
     this.disposed = true;
+    this.transportEpoch += 1;
+    // Also ends a pending ensureStreamFetched, which would re-arm the renderer from here.
+    this.currentStreamKey = null;
     this.cp.dispose();
     this.log.debug('disposed', { zoneId: this.zoneId });
   }
@@ -513,11 +551,18 @@ export class DlnaOutput implements ZoneOutput {
    * and a device that stays silent keeps the MP3 default.
    */
   private probeCapabilities(): void {
-    if (this.capabilityProbe || this.losslessSupported !== undefined) {
+    // `null` is asked again: a renderer that was off when the server started answers later.
+    if (this.capabilityProbe || typeof this.losslessSupported === 'boolean') {
       return;
     }
     this.capabilityProbe = (async () => {
-      const types = await this.cp.getSinkContentTypes();
+      const cp = this.cp;
+      const types = await cp.getSinkContentTypes();
+      if (this.disposed) {
+        // The lookup may have started an event subscription after dispose() ended it.
+        cp.dispose();
+        return;
+      }
       if (!types) {
         this.losslessSupported = null;
         return;
@@ -531,9 +576,13 @@ export class DlnaOutput implements ZoneOutput {
         streamFormat: this.streamFormat,
         using: this.streamProfile(),
       });
-    })().catch(() => {
-      this.losslessSupported = null;
-    });
+    })()
+      .catch(() => {
+        this.losslessSupported = null;
+      })
+      .finally(() => {
+        this.capabilityProbe = undefined;
+      });
   }
 
   /** Start the GENA event subscription once, so device-side volume flows into zone state. */
@@ -543,8 +592,9 @@ export class DlnaOutput implements ZoneOutput {
     }
     this.eventsSubscribed = true;
     const localHost = this.ports.config.getSystemConfig().audioserver?.ip?.trim() || '127.0.0.1';
+    const cp = this.cp;
     try {
-      await this.cp.subscribeEvents(
+      await cp.subscribeEvents(
         {
           onTransport: (event) => this.onRemoteTransport(event),
           onRendering: (event) => this.onRemoteRendering(event),
@@ -556,6 +606,10 @@ export class DlnaOutput implements ZoneOutput {
         zoneId: this.zoneId,
         message: err instanceof Error ? err.message : String(err),
       });
+    }
+    if (this.disposed) {
+      // Disposed while the renderer was being looked up: the subscription started after that.
+      cp.dispose();
     }
   }
 

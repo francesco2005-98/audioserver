@@ -50,7 +50,8 @@ export class ZoneArtworkColorService {
   }
 
   private async resolve(zoneId: number, coverUrl: string): Promise<void> {
-    const palette = await this.deps.getPalette(coverUrl);
+    // Unreadable artwork means no palette. Started from a state patch, so nobody would catch a throw.
+    const palette = await this.deps.getPalette(coverUrl).catch(() => null);
     if (this.resolved.get(zoneId) !== coverUrl) {
       // The zone moved on while we were fetching; the newer request owns the field.
       return;

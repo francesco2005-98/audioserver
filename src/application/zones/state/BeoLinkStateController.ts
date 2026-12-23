@@ -3,6 +3,7 @@ import { Readable } from 'node:stream';
 import type { ZoneConfig } from '@/domain/config/types';
 import type { ZoneState } from '@/domain/zones/zoneState';
 import { AudioType } from '@/domain/zones/enums';
+import { getZoneMaxVolume } from '@/application/zones/helpers/stateHelpers';
 import { createLogger } from '@/shared/logging/logger';
 import type { ZoneStateController } from '@/application/zones/state/StateController';
 
@@ -15,6 +16,8 @@ const RECONNECT_MIN_MS = 1_000;
 const RECONNECT_MAX_MS = 15_000;
 const IDLE_TIMEOUT_MS = 90_000;
 const IDLE_CHECK_INTERVAL_MS = 15_000;
+/** How long the speaker gets to answer; past it the attempt counts as failed and is retried. */
+const REQUEST_TIMEOUT_MS = 10_000;
 
 /**
  * Minimal BeoLink external state ingestion.
@@ -27,6 +30,7 @@ export class BeoLinkStateController implements ZoneStateController {
   private readonly notifyUrl: string | null;
   private readonly coverBaseOrigin: string | null;
   private stream: Readable | null = null;
+  private connection: AbortController | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private idleWatchdogTimer: NodeJS.Timeout | null = null;
   private lastActivityAt = 0;
@@ -103,8 +107,20 @@ export class BeoLinkStateController implements ZoneStateController {
 
   private async connect(): Promise<void> {
     if (this.stopped || !this.notifyUrl) return;
+    const connection = new AbortController();
+    this.connection = connection;
+    // Only the answer is timed; the stream behind it stays open for as long as there is news.
+    const timeout = setTimeout(
+      () => connection.abort(new Error('connect timeout')),
+      REQUEST_TIMEOUT_MS,
+    );
     try {
-      const response = await fetch(this.notifyUrl);
+      const response = await fetch(this.notifyUrl, { signal: connection.signal });
+      clearTimeout(timeout);
+      if (this.stopped || this.connection !== connection) {
+        connection.abort();
+        return;
+      }
       if (!response.ok) {
         throw new Error(`http ${response.status}`);
       }
@@ -112,9 +128,13 @@ export class BeoLinkStateController implements ZoneStateController {
         throw new Error('missing response body');
       }
 
-      const parsed = Readable.fromWeb(
+      const source = Readable.fromWeb(
         response.body as unknown as globalThis.ReadableStream<Uint8Array>,
-      ).pipe(ndjson.parse());
+      );
+      const parsed = source.pipe(ndjson.parse());
+      // `pipe` does not carry errors over, and one nobody listens to takes the process down: a
+      // speaker that is unplugged resets the connection exactly here.
+      source.on('error', (err) => parsed.destroy(err));
       this.stream = parsed;
       this.lastActivityAt = Date.now();
       this.startIdleWatchdog();
@@ -186,6 +206,7 @@ export class BeoLinkStateController implements ZoneStateController {
         void this.scheduleReconnect();
       });
     } catch (err) {
+      clearTimeout(timeout);
       if (this.stopped) return;
       if (isAbortLikeError(err)) return;
       this.log.warn('beolink connect failed; reconnecting', {
@@ -225,17 +246,20 @@ export class BeoLinkStateController implements ZoneStateController {
   }
 
   private teardownStream(): void {
-    if (!this.stream) {
+    const connection = this.connection;
+    this.connection = null;
+    const stream = this.stream;
+    if (!stream) {
+      connection?.abort();
       return;
     }
-    const stream = this.stream;
     this.stream = null;
     // Suppress expected error events that can be emitted while shutting down.
-    stream.once('error', () => undefined);
-    stream.removeAllListeners('data');
-    stream.removeAllListeners('close');
-    stream.destroy();
     stream.removeAllListeners();
+    stream.on('error', () => undefined);
+    stream.destroy();
+    // Destroying the parser leaves the request feeding it open, so close that as well.
+    connection?.abort();
   }
 
   private startIdleWatchdog(): void {
@@ -293,6 +317,7 @@ export class BeoLinkStateController implements ZoneStateController {
     isRelative: boolean,
   ): Promise<void> {
     const resolved = await this.resolveVolumeLevel(level, isRelative);
+    if (this.stopped) return;
     if (resolved == null) {
       this.log.warn('beolink volume command skipped; unable to resolve current volume', {
         zoneId: this.zone.id,
@@ -319,7 +344,7 @@ export class BeoLinkStateController implements ZoneStateController {
 
   private async resolveVolumeLevel(level: number, isRelative: boolean): Promise<number | null> {
     if (!isRelative) {
-      return clamp(Math.round(level), 0, this.lastKnownVolumeMax);
+      return clamp(Math.round(level), 0, this.volumeCeiling());
     }
     let base = this.lastKnownVolume;
     if (base == null) {
@@ -328,7 +353,12 @@ export class BeoLinkStateController implements ZoneStateController {
     if (base == null) {
       return null;
     }
-    return clamp(Math.round(base + level), 0, this.lastKnownVolumeMax);
+    return clamp(Math.round(base + level), 0, this.volumeCeiling());
+  }
+
+  /** What the speaker can do, or what the zone allows, whichever is lower. */
+  private volumeCeiling(): number {
+    return Math.min(this.lastKnownVolumeMax, getZoneMaxVolume(this.zone));
   }
 
   private async fetchCurrentVolumeLevel(): Promise<number | null> {
@@ -337,7 +367,7 @@ export class BeoLinkStateController implements ZoneStateController {
     }
     const url = `${this.coverBaseOrigin}/BeoZone/Zone/Sound/Volume/Speaker/Level`;
     try {
-      const response = await fetch(url);
+      const response = await fetch(url, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
       if (!response.ok) {
         return null;
       }
@@ -372,6 +402,7 @@ export class BeoLinkStateController implements ZoneStateController {
         method: request.method,
         headers: request.contentType ? { 'Content-Type': request.contentType } : undefined,
         body: request.body,
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
       if (response.ok) {
         this.log.info('beolink command sent', {

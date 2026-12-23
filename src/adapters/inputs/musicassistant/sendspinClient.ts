@@ -113,7 +113,8 @@ export class SendspinClient {
         }
       });
       ws.on('message', (buf) => {
-        if (settled) return;
+        // A socket that was replaced or closed in the meantime no longer speaks for this player.
+        if (settled || this.ws !== ws) return;
         const msg = buf.toString();
         if (msg.includes('auth_ok') || msg.includes('hello') || msg.includes('player')) {
           this.ready = true;
@@ -142,7 +143,14 @@ export class SendspinClient {
         resolve(false);
       });
       ws.on('close', () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timeout);
+          resolve(false);
+        }
+        if (this.ws !== ws) return;
         this.ready = false;
+        this.clearSyncTimers();
         this.scheduleReconnect('ws-close');
       });
     });
@@ -170,6 +178,10 @@ export class SendspinClient {
     }
     this.stream = null;
     this.streamFormat = null;
+    this.clearSyncTimers();
+  }
+
+  private clearSyncTimers(): void {
     if (this.timeSyncTimer) clearInterval(this.timeSyncTimer);
     if (this.stateTimer) clearInterval(this.stateTimer);
     this.timeSyncTimer = null;
@@ -192,7 +204,7 @@ export class SendspinClient {
     if (existing) return Promise.resolve(existing);
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
-        const idx = this.pendingStreamResolvers.indexOf(resolve);
+        const idx = this.pendingStreamResolvers.indexOf(wrapped);
         if (idx >= 0) this.pendingStreamResolvers.splice(idx, 1);
         this.log.warn('sendspin stream await timed out', { playerId: this.playerId, timeoutMs });
         resolve(null);
@@ -206,8 +218,9 @@ export class SendspinClient {
   }
 
   private bootstrapProtocol(ws: WebSocket): void {
-    ws.on('message', (data: WebSocket.RawData) => {
-      if (typeof data === 'string' || data instanceof String) {
+    ws.on('message', (data: WebSocket.RawData, isBinary: boolean) => {
+      if (this.ws !== ws) return;
+      if (!isBinary) {
         const text = data.toString();
         try {
           const msg = JSON.parse(text);
@@ -220,7 +233,9 @@ export class SendspinClient {
       }
       if (data instanceof Buffer || data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
         const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
-        const first = buf.find((b) => b > 0x20) ?? buf[0];
+        // The first byte alone, which for audio is the slot. Looking further ran into the timestamp,
+        // and whenever that happened to hold a bracket the audio was thrown away as broken JSON.
+        const first = buf[0];
         if (first === 0x7b /* { */ || first === 0x5b /* [ */) {
           const text = buf.toString('utf8');
           try {
@@ -261,6 +276,7 @@ export class SendspinClient {
         /* ignore */
       }
     };
+    this.clearSyncTimers();
     sendTimeSync();
     sendState();
     this.timeSyncTimer = setInterval(() => sendTimeSync(), 2000);
@@ -392,10 +408,13 @@ export class SendspinClient {
     const normalizedCmd =
       typeof rawCmd === 'string' ? rawCmd.toLowerCase().replace(/[^a-z0-9]+/g, '_') : '';
     this.log.info('sendspin server command', { playerId: this.playerId, command: rawCmd, volume: vol, mute });
+    // The protocol speaks whole percent, so a 1 is one percent; only a real fraction is a share of 1.
     const normalizedVolume =
-      typeof vol === 'number'
-        ? Math.max(0, Math.min(100, vol <= 1 ? Math.round(vol * 100) : Math.round(vol)))
+      typeof vol === 'number' && Number.isFinite(vol)
+        ? Math.max(0, Math.min(100, vol > 0 && vol < 1 ? Math.round(vol * 100) : Math.round(vol)))
         : null;
+    const volumeBefore = this.volume;
+    const mutedBefore = this.muted;
     if (normalizedVolume !== null) this.volume = normalizedVolume;
     if (typeof mute === 'boolean') this.muted = mute;
     if (normalizedVolume === null && normalizedCmd) {
@@ -410,6 +429,8 @@ export class SendspinClient {
         normalizedCmd === 'volume_down__'
       ) {
         this.volume = Math.max(0, this.volume - this.volumeStep);
+      } else if (typeof mute === 'boolean') {
+        // Said outright: `mute` with `mute: false` is how this protocol unmutes.
       } else if (normalizedCmd === 'volume_mute' || normalizedCmd === 'mute') {
         this.muted = true;
       } else if (normalizedCmd === 'volume_unmute' || normalizedCmd === 'unmute') {
@@ -419,8 +440,11 @@ export class SendspinClient {
     try {
       this.onStream?.command?.(this.zoneId, this.playerId, {
         command: normalizedCmd || undefined,
-        volume: this.volume,
-        mute: typeof mute === 'boolean' ? mute : undefined,
+        // Only what this command was about. The level kept here starts at 100 and is not the
+        // room's: sent along with a mute, it turned the room all the way up.
+        volume:
+          normalizedVolume !== null || this.volume !== volumeBefore ? this.volume : undefined,
+        mute: typeof mute === 'boolean' || this.muted !== mutedBefore ? this.muted : undefined,
       });
     } catch (err) {
       this.log.debug('sendspin command dispatch failed', {

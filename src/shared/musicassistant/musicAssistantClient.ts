@@ -11,12 +11,20 @@ interface PendingEntry {
   buffer?: unknown[];
 }
 
+/** How long a host that accepts the TCP connection may take to become a websocket. */
+const HANDSHAKE_TIMEOUT_MS = 10_000;
+const RPC_TIMEOUT_MS = 15_000;
+
 /**
  * Minimal websocket RPC client for Music Assistant.
  */
 export class MusicAssistantClient {
   private readonly log = createLogger('Content', 'MusicAssistantClient');
   private ws?: WebSocket;
+  /** The newest socket, from the moment it is dialled; `ws` only follows once it is open. */
+  private socket?: WebSocket;
+  /** Set by {@link cleanup}: nothing may dial again after the last user let go. */
+  private closed = false;
   private connecting = false;
   private authenticated = false;
   private authInFlight: Promise<void> | null = null;
@@ -37,6 +45,9 @@ export class MusicAssistantClient {
   ) {}
 
   public async connect(): Promise<void> {
+    if (this.closed) {
+      throw new Error('music assistant client closed');
+    }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       return;
     }
@@ -49,14 +60,14 @@ export class MusicAssistantClient {
 
     const url = `ws://${this.host}:${this.port}/ws`;
     this.connectPromise = new Promise<void>((resolve, reject) => {
-      const ws = new WebSocket(url);
+      const ws = new WebSocket(url, { handshakeTimeout: HANDSHAKE_TIMEOUT_MS });
+      this.socket = ws;
       let resolved = false;
 
       ws.on('open', () => {
         this.ws = ws;
         this.connecting = false;
         this.authenticated = false;
-        this.reconnectAttempts = 0;
         resolved = true;
         this.log.info('music assistant socket connected', { url });
         this.lastPong = Date.now();
@@ -76,12 +87,16 @@ export class MusicAssistantClient {
         }, 10000);
         // Authenticate if token is provided and wait before resolving.
         if (this.authToken) {
-          this.authInFlight = this.authenticate().catch((err) => {
+          const auth = this.authenticate().catch((err) => {
             this.log.warn('music assistant auth failed', { message: err instanceof Error ? err.message : String(err) });
             throw err;
           });
-          this.authInFlight
+          this.authInFlight = auth;
+          auth
             .then(() => {
+              // Only now is the connection good: counting the bare open as success kept a
+              // rejected token redialling at the shortest delay forever.
+              this.reconnectAttempts = 0;
               resolve();
             })
             .catch((err) => {
@@ -94,23 +109,28 @@ export class MusicAssistantClient {
               reject(err);
             })
             .finally(() => {
-              this.authInFlight = null;
+              if (this.authInFlight === auth) this.authInFlight = null;
             });
         } else {
+          this.reconnectAttempts = 0;
           resolve();
         }
       });
 
       ws.on('message', (buf) => this.handleMessage(buf));
       ws.on('close', () => {
+        if (!resolved) reject(new Error('socket closed'));
+        // Let go on purpose, or already replaced: not an outage to recover from.
+        if (this.closed || this.socket !== ws) return;
         this.logConnectionIssue('music assistant socket closed', url, 'warn');
         this.teardown();
-        if (!resolved) reject(new Error('socket closed'));
         this.scheduleReconnect();
       });
       ws.on('error', (err) => {
-        this.logConnectionIssue('music assistant socket error', url, 'error', String(err));
-        this.connecting = false;
+        if (!this.closed && this.socket === ws) {
+          this.logConnectionIssue('music assistant socket error', url, 'error', String(err));
+          this.connecting = false;
+        }
         if (!resolved) reject(err);
       });
     });
@@ -122,13 +142,15 @@ export class MusicAssistantClient {
   }
 
   public cleanup(): void {
+    this.closed = true;
     this.teardown();
     try {
-      this.ws?.terminate();
+      this.socket?.terminate();
     } catch {
       /* ignore */
     }
     this.ws = undefined;
+    this.socket = undefined;
     this.authenticated = false;
     this.authInFlight = null;
     this.connectPromise = null;
@@ -139,7 +161,15 @@ export class MusicAssistantClient {
     return () => this.eventHandlers.delete(cb);
   }
 
-  public async rpc(command: string, args?: Record<string, unknown>): Promise<unknown> {
+  /**
+   * @param timeoutMs how long the answer may take, for the few commands MA only answers once
+   *   the thing itself is over.
+   */
+  public async rpc(
+    command: string,
+    args?: Record<string, unknown>,
+    timeoutMs = RPC_TIMEOUT_MS,
+  ): Promise<unknown> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       await this.connect();
     }
@@ -148,16 +178,12 @@ export class MusicAssistantClient {
     }
 
     if (this.authToken && !this.authenticated && command !== 'auth' && command !== 'auth/login') {
-      if (this.authInFlight) {
-        // Best-effort wait; error is handled in the next authInFlight catch.
-        await bestEffort(() => this.authInFlight as Promise<void>, { fallback: undefined });
-      } else {
-        this.authInFlight = this.authenticate();
-      }
-      await this.authInFlight.catch((err) => {
+      const auth = this.authInFlight ?? this.authenticate();
+      this.authInFlight = auth;
+      await auth.catch((err) => {
         this.log.warn('music assistant auth before rpc failed', { command, message: err instanceof Error ? err.message : String(err) });
       });
-      this.authInFlight = null;
+      if (this.authInFlight === auth) this.authInFlight = null;
     }
 
     const messageId = ++this.nextMsgId;
@@ -171,7 +197,7 @@ export class MusicAssistantClient {
       const timeout = setTimeout(() => {
         this.pending.delete(key);
         reject(new Error(`RPC timeout for ${command}`));
-      }, 15000);
+      }, timeoutMs);
 
       this.pending.set(key, {
         resolve: (val) => {
@@ -291,7 +317,7 @@ export class MusicAssistantClient {
   }
 
   private scheduleReconnect(): void {
-    if (this.reconnectTimer) return;
+    if (this.closed || this.reconnectTimer) return;
     const baseDelay = 2000;
     const maxDelay = 30000;
     const attempt = Math.min(this.reconnectAttempts, 6);

@@ -5,13 +5,15 @@ import type { Route } from '@/adapters/http/adminApi/routeTypes';
 import type { AdminSessionStore } from '@/adapters/http/adminApi/auth/adminSessionStore';
 import {
   MiniserverAuthClient,
+  miniserverAddressUnconfirmed,
   readMiniserverBaseUrlFromConfig,
 } from '@/adapters/http/adminApi/auth/miniserverAuthClient';
+import { LoginThrottle } from '@/adapters/http/adminApi/auth/loginThrottle';
 import { MiniserverAuthError } from '@/adapters/http/adminApi/auth/types';
 import { hasAdminUser, rememberLoxoneUser, saveUser, verifyUser } from '@/application/auth/localUsers';
 
 /** Same constraint the users API applies — the name travels in URLs/Subsonic queries. */
-const USERNAME_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+const USERNAME_PATTERN = /^[A-Za-z0-9._@-]{1,64}$/;
 const MAX_CREDENTIAL_LENGTH = 256;
 
 export type AuthHandlerDeps = {
@@ -24,6 +26,7 @@ export type AuthHandlerDeps = {
 };
 
 export function buildAuthRoutes(deps: AuthHandlerDeps): Route[] {
+  const throttle = new LoginThrottle();
   return [
     {
       method: 'POST',
@@ -33,7 +36,7 @@ export function buildAuthRoutes(deps: AuthHandlerDeps): Route[] {
     {
       method: 'POST',
       pattern: /^\/auth\/login$/,
-      handler: async (req, res) => handleAuthLogin(req, res, deps),
+      handler: async (req, res) => handleAuthLogin(req, res, deps, throttle),
     },
     {
       method: 'GET',
@@ -61,10 +64,10 @@ async function handleAuthSetup(
     deps.sendJson(res, 409, { error: 'already-set-up' });
     return;
   }
-  const body = (await deps.readJsonBody(req, res)) as { username?: string; password?: string } | null;
+  const body = (await deps.readJsonBody(req, res)) as { username?: unknown; password?: unknown } | null;
   if (res.writableEnded) return;
 
-  const username = body?.username?.trim() ?? '';
+  const username = typeof body?.username === 'string' ? body.username.trim() : '';
   const password = typeof body?.password === 'string' ? body.password : '';
   if (!USERNAME_PATTERN.test(username)) {
     deps.sendJson(res, 400, { error: 'invalid-username' });
@@ -75,7 +78,19 @@ async function handleAuthSetup(
     return;
   }
 
-  await saveUser(deps.configPort, { username, password, admin: true, source: 'local' });
+  // Checked again inside the write: the check above is as old as the request body, and a second
+  // setup sent meanwhile must not add another admin or replace the first one's password.
+  const saved = await saveUser(deps.configPort, {
+    username,
+    password,
+    admin: true,
+    source: 'local',
+    onlyIfNoAdmin: true,
+  });
+  if (!saved) {
+    deps.sendJson(res, 409, { error: 'already-set-up' });
+    return;
+  }
   await deps.configPort.updateConfig((cfg) => {
     cfg.system.audioserver.setupComplete = true;
   });
@@ -97,14 +112,29 @@ async function handleAuthLogin(
   req: IncomingMessage,
   res: ServerResponse,
   deps: AuthHandlerDeps,
+  throttle: LoginThrottle,
 ): Promise<void> {
-  const body = (await deps.readJsonBody(req, res)) as { username?: string; password?: string } | null;
+  const body = (await deps.readJsonBody(req, res)) as { username?: unknown; password?: unknown } | null;
   if (res.writableEnded) return;
 
-  const username = body?.username?.trim() ?? '';
+  const username = typeof body?.username === 'string' ? body.username.trim() : '';
   const password = typeof body?.password === 'string' ? body.password : '';
   if (!username || !password) {
     deps.sendJson(res, 400, { error: 'invalid-auth-payload' });
+    return;
+  }
+
+  const address = req.socket?.remoteAddress ?? 'unknown';
+  const waitMs = throttle.begin(address);
+  if (waitMs > 0) {
+    const retryAfterSeconds = Math.ceil(waitMs / 1000);
+    deps.log.warn('login refused: too many failed attempts', { address, retryAfterSeconds });
+    res.setHeader('Retry-After', String(retryAfterSeconds));
+    deps.sendJson(res, 429, {
+      error: 'too-many-attempts',
+      message: `Too many failed logins. Try again in ${retryAfterSeconds} seconds.`,
+      retryAfterSeconds,
+    });
     return;
   }
 
@@ -117,10 +147,12 @@ async function handleAuthLogin(
   const localUser = verifyUser(deps.configPort, username, password);
   if (localUser) {
     if (!localUser.admin) {
+      throttle.refund(address);
       deps.log.warn('local login refused: not an admin account', { username });
       deps.sendJson(res, 403, { error: 'insufficient-permissions' });
       return;
     }
+    throttle.succeeded(address);
     const session = deps.sessionStore.create(username);
     res.setHeader('Set-Cookie', deps.sessionStore.buildCookie(req, session));
     deps.sendJson(res, 200, {
@@ -141,8 +173,15 @@ async function handleAuthLogin(
     deps.sendJson(res, 401, { error: 'invalid-credentials' });
     return;
   }
+  if (miniserverAddressUnconfirmed(cfg)) {
+    throttle.refund(address);
+    deps.log.warn('miniserver login refused: its address changed and is not confirmed', { username });
+    deps.sendJson(res, 409, { error: 'miniserver-changed' });
+    return;
+  }
   const miniserverBaseUrl = readMiniserverBaseUrlFromConfig(cfg);
   if (!miniserverBaseUrl) {
+    throttle.refund(address);
     deps.sendJson(res, 409, { error: 'miniserver-not-configured' });
     return;
   }
@@ -171,7 +210,8 @@ async function handleAuthLogin(
       });
     }
 
-    const session = deps.sessionStore.create(username);
+    throttle.succeeded(address);
+    const session = deps.sessionStore.create(username, 'loxone');
     res.setHeader('Set-Cookie', deps.sessionStore.buildCookie(req, session));
     deps.sendJson(res, 200, {
       ok: true,
@@ -184,6 +224,10 @@ async function handleAuthLogin(
       token: session.id,
     });
   } catch (err) {
+    // Only a refused password counts; an unreachable Miniserver says nothing about it.
+    if (!(err instanceof MiniserverAuthError && err.code === 'invalid-credentials')) {
+      throttle.refund(address);
+    }
     if (err instanceof MiniserverAuthError) {
       deps.log.warn('miniserver auth failed', { code: err.code, message: err.message, username, miniserverBaseUrl });
       if (err.code === 'invalid-credentials') {

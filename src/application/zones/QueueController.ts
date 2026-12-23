@@ -19,6 +19,9 @@ import {
 import type { ZoneState } from '@/domain/zones/zoneState';
 import type { QueueAuthority, QueueItem, ZoneContext } from '@/application/zones/internal/zoneTypes';
 import { ZoneRepository } from '@/application/zones/ZoneRepository';
+import { isCursorOnUnplayedFollower } from '@/application/zones/playback/queueOps';
+
+type QueueSnapshot = { items: QueueItem[]; currentIndex: number; shuffled: boolean };
 
 type QueueControllerDeps = {
   log: ComponentLogger;
@@ -362,11 +365,20 @@ export class QueueController {
     // zone becomes idle (activeInput = null) and we must not let an async Spotify
     // API response re-apply the last track's duration over the reset value of 0.
     if (duration <= 0 && ctx.activeInput) {
-      void this.resolveTrackDuration(current.audiopath).then((dur) => {
-        if (dur > 0) {
-          this.deps.applyPatch(zoneId, { duration: dur });
-        }
-      });
+      this.resolveTrackDuration(current.audiopath)
+        .then((dur) => {
+          // The lookup goes out to the service; by the time it answers the zone may be elsewhere.
+          if (dur > 0 && ctx.activeInput && ctx.queueController.current()?.audiopath === current.audiopath) {
+            this.deps.applyPatch(zoneId, { duration: dur });
+          }
+        })
+        .catch((error) => {
+          this.log.debug('track duration lookup failed', {
+            zoneId,
+            audiopath: current.audiopath,
+            message: error instanceof Error ? error.message : String(error),
+          });
+        });
     }
     if (!this.deps.isRadioAudiopath(current.audiopath, current.audiotype)) {
       this.deps.notifier.notifyQueueUpdated(zoneId, ctx.queue.items.length);
@@ -430,8 +442,14 @@ export class QueueController {
   /**
    * Page through a service folder and collect its items.
    *
-   * Stops at the caller's cap, at a short page, or at a hard 1000-item ceiling
-   * that keeps "play my whole library" from pulling everything into one queue.
+   * Stops at the caller's cap, at the end of the folder, or at a hard 1000-item
+   * ceiling that keeps "play my whole library" from pulling everything into one queue.
+   *
+   * A short page is the end only when nobody knows the total. A provider drops the
+   * tracks its service has withdrawn, so with a known total a page of 48 out of 50
+   * is a page with two gaps in it, and the rest of the playlist follows. The next
+   * offset then counts what was asked for, not what came back: offsets are the
+   * service's, and the withdrawn tracks still occupy theirs.
    */
   private async collectServiceFolderItems(
     providerId: string,
@@ -443,18 +461,19 @@ export class QueueController {
     const pageSize = 50;
     let offset = 0;
     let total = Number.MAX_SAFE_INTEGER;
+    let emptyPages = 0;
     while (offset < total) {
       const folder = await this.contentPort.getServiceFolder(providerId, user, folderId, offset, pageSize);
       const items = folder?.items ?? [];
-      if (items.length === 0) {
-        break;
-      }
+      const totalKnown = folder?.totalKnown === true;
+      // One page of nothing but withdrawn tracks is possible; two in a row is a total that is wrong.
+      emptyPages = items.length === 0 ? emptyPages + 1 : 0;
       allItems.push(...items);
-      total = Number.isFinite(folder?.totalitems) ? folder!.totalitems : Number.MAX_SAFE_INTEGER;
-      offset += items.length;
-      if (items.length < pageSize) {
+      if (items.length < pageSize && (!totalKnown || emptyPages > 1)) {
         break;
       }
+      total = Number.isFinite(folder?.totalitems) ? folder!.totalitems : Number.MAX_SAFE_INTEGER;
+      offset += totalKnown ? Math.max(pageSize, items.length) : items.length;
       if (maxItems && allItems.length >= maxItems) {
         break;
       }
@@ -669,30 +688,7 @@ export class QueueController {
           return mapFolderItemsToQueue([track], zoneName, 5, user, undefined, defaultSpotifyUserId);
         }
       }
-      // Fetch full playlist/album in pages of 50.
-      const allItems: ContentFolderItem[] = [];
-      const pageSize = 50;
-      let offset = 0;
-      let total = Number.MAX_SAFE_INTEGER;
-      while (offset < total) {
-        const folder = await this.contentPort.getServiceFolder('spotify', user, folderId, offset, pageSize);
-        const items = folder?.items ?? [];
-        if (items.length === 0) {
-          break;
-        }
-        allItems.push(...items);
-        total = Number.isFinite(folder?.totalitems) ? folder!.totalitems : Number.MAX_SAFE_INTEGER;
-        offset += items.length;
-        if (items.length < pageSize) {
-          break;
-        }
-        if (maxItems && allItems.length >= maxItems) {
-          break;
-        }
-        if (allItems.length >= 1000) {
-          break;
-        }
-      }
+      const allItems = await this.collectServiceFolderItems('spotify', user, folderId, maxItems);
       if (allItems.length) {
         const trimmed = maxItems ? allItems.slice(0, maxItems) : allItems;
         return mapFolderItemsToQueue(trimmed, zoneName, 5, user, station ?? decoded, defaultSpotifyUserId);
@@ -723,13 +719,26 @@ export class QueueController {
       }
       const current = ctx.queueController.current()?.audiopath ?? '';
       const normalizedCurrent = normalizeSpotifyAudiopath(current || '');
-      const nextIndex = fullQueue.findIndex(
-        (item) => normalizeSpotifyAudiopath(item.audiopath) === normalizedCurrent,
-      );
+      const isCurrent = (item: QueueItem | undefined): boolean =>
+        normalizeSpotifyAudiopath(item?.audiopath ?? '') === normalizedCurrent;
+      // The full list starts with the part already queued, so the position holds as long as the
+      // queue was not shuffled. Ask it first: a track that is on the list twice is found by path
+      // at its first occurrence, which is not necessarily the one playing.
+      const heldIndex = ctx.queueController.currentIndex();
+      const nextIndex = isCurrent(fullQueue[heldIndex]) ? heldIndex : fullQueue.findIndex(isCurrent);
       const startIndex = nextIndex >= 0 ? nextIndex : ctx.queueController.currentIndex();
       const prevShuffle = ctx.queue.shuffle;
       const prevRepeat = ctx.queue.repeat;
+      const replacedUid = ctx.queueController.current()?.unique_id;
       ctx.queueController.setItems(fullQueue, startIndex);
+      const filled = ctx.queueController.current();
+      if (filled && replacedUid && ctx.state?.qid === replacedUid) {
+        // Same track, new row: the full list was built anew, ids included.
+        this.deps.applyPatch(ctx.id, {
+          qindex: ctx.queueController.currentIndex(),
+          qid: filled.unique_id,
+        });
+      }
       ctx.metadata.queueShuffled = false;
       ctx.queue.shuffle = prevShuffle;
       ctx.queue.repeat = prevRepeat;
@@ -827,16 +836,44 @@ export class QueueController {
   }
 
   private pushUndoSnapshot(ctx: ZoneContext): void {
-    const stack =
-      (ctx.metadata.queueUndoStack as Array<{ items: QueueItem[]; currentIndex: number }> | undefined) ?? [];
+    const stack = (ctx.metadata.queueUndoStack as QueueSnapshot[] | undefined) ?? [];
     stack.push({
       items: ctx.queue.items.map((item) => ({ ...item })),
       currentIndex: ctx.queueController.currentIndex(),
+      shuffled: Boolean(ctx.metadata.queueShuffled),
     });
     while (stack.length > QueueController.UNDO_DEPTH) {
       stack.shift();
     }
     ctx.metadata.queueUndoStack = stack;
+  }
+
+  /**
+   * Put an edited list in the queue.
+   *
+   * `originalIndex` is what un-shuffling sorts by. In an unshuffled queue the order on screen *is*
+   * the original order, so it is numbered afresh — keeping the old numbers made a later
+   * shuffle-and-back undo the edit. In a shuffled queue the items keep theirs, and whoever adds
+   * items gives them a place among them.
+   */
+  private applyEdit(ctx: ZoneContext, items: QueueItem[], currentIndex: number): void {
+    const next = ctx.metadata.queueShuffled
+      ? items
+      : items.map((item) => ({ ...item, originalIndex: undefined }));
+    ctx.queueController.setItems(next, currentIndex);
+    this.patchPlayingIndex(ctx);
+  }
+
+  /** Follow the sounding track to its new row; clients highlight the row named by `qindex`. */
+  private patchPlayingIndex(ctx: ZoneContext): void {
+    const playing = ctx.state?.qid;
+    if (!playing) {
+      return;
+    }
+    const index = ctx.queue.items.findIndex((item) => item.unique_id === playing);
+    if (index >= 0 && index !== ctx.state.qindex) {
+      this.deps.applyPatch(ctx.id, { qindex: index });
+    }
   }
 
   private async resolveItemsForUri(ctx: ZoneContext, audiopath: string): Promise<QueueItem[]> {
@@ -870,7 +907,9 @@ export class QueueController {
     }
     this.pushUndoSnapshot(ctx);
     const currentIndex = ctx.queueController.currentIndex();
-    ctx.queueController.setItems(ctx.queue.items.concat(items), currentIndex);
+    const last = ctx.queue.items.reduce((max, item, idx) => Math.max(max, item.originalIndex ?? idx), -1);
+    const added = items.map((item, idx) => ({ ...item, originalIndex: last + 1 + idx }));
+    this.applyEdit(ctx, ctx.queue.items.concat(added), currentIndex);
     this.deps.notifier.notifyQueueUpdated(zoneId, ctx.queue.items.length);
     this.log.debug('queue append', { zoneId, added: items.length, total: ctx.queue.items.length });
     return true;
@@ -892,10 +931,21 @@ export class QueueController {
     }
     this.pushUndoSnapshot(ctx);
     const currentIndex = ctx.queueController.currentIndex();
-    const insertAt = ctx.queue.items.length ? currentIndex + 1 : 0;
+    const cursorUnplayed = isCursorOnUnplayedFollower(ctx);
+    const insertAt = !ctx.queue.items.length || cursorUnplayed ? currentIndex : currentIndex + 1;
     const next = ctx.queue.items.slice();
-    next.splice(insertAt, 0, ...items);
-    ctx.queueController.setItems(next, currentIndex);
+    const originals = next.map((item, idx) => item.originalIndex ?? idx);
+    const after = originals[insertAt - 1] ?? -1;
+    const before = Math.min(after + 1, ...originals.filter((value) => value > after));
+    const added = items.map((item, idx) => ({
+      ...item,
+      originalIndex: after + ((before - after) * (idx + 1)) / (items.length + 1),
+    }));
+    next.splice(insertAt, 0, ...added);
+    this.applyEdit(ctx, next, currentIndex);
+    if (cursorUnplayed) {
+      ctx.metadata.queueCursorUnplayed = ctx.queueController.current()?.unique_id;
+    }
     this.deps.notifier.notifyQueueUpdated(zoneId, ctx.queue.items.length);
     this.log.debug('queue insert', { zoneId, added: items.length, insertAt, total: ctx.queue.items.length });
     return insertAt;
@@ -930,7 +980,13 @@ export class QueueController {
     } else if (idx === currentIndex) {
       newCurrent = Math.min(currentIndex, next.length - 1);
     }
-    ctx.queueController.setItems(next, Math.max(0, newCurrent));
+    // Removing the row that is playing does not stop it: the follower moves under the cursor and is
+    // what comes next, so it has to be marked as not played yet or the end of the track skips it.
+    const followerTakesCursor = idx === currentIndex && idx < next.length;
+    this.applyEdit(ctx, next, Math.max(0, newCurrent));
+    if (followerTakesCursor) {
+      ctx.metadata.queueCursorUnplayed = ctx.queueController.current()?.unique_id;
+    }
     this.deps.notifier.notifyQueueUpdated(zoneId, ctx.queue.items.length);
     this.log.debug('queue remove', { zoneId, removedIndex: idx, total: ctx.queue.items.length });
     return true;
@@ -968,7 +1024,7 @@ export class QueueController {
     const newCurrent = currentUid
       ? next.findIndex((item) => item.unique_id === currentUid)
       : ctx.queueController.currentIndex();
-    ctx.queueController.setItems(next, Math.max(0, newCurrent));
+    this.applyEdit(ctx, next, Math.max(0, newCurrent));
     this.deps.notifier.notifyQueueUpdated(zoneId, ctx.queue.items.length);
     this.log.debug('queue move', { zoneId, from, insertAt, total: ctx.queue.items.length });
     return true;
@@ -993,14 +1049,31 @@ export class QueueController {
     if (!ctx) {
       return false;
     }
-    const stack = ctx.metadata.queueUndoStack as
-      | Array<{ items: QueueItem[]; currentIndex: number }>
-      | undefined;
+    const stack = ctx.metadata.queueUndoStack as QueueSnapshot[] | undefined;
     const snapshot = stack?.pop();
     if (!snapshot) {
       return false;
     }
-    ctx.queueController.setItems(snapshot.items, snapshot.currentIndex);
+    // Undo is about the list, not the playback: the queue may have moved on since the edit, and
+    // going back to where it was then would replay what has been heard.
+    const heldUid = ctx.queueController.current()?.unique_id;
+    const cursorUnplayed = isCursorOnUnplayedFollower(ctx);
+    const indexOf = (uid: string | undefined): number =>
+      uid ? snapshot.items.findIndex((item) => item.unique_id === uid) : -1;
+    const playingIndex = cursorUnplayed ? indexOf(ctx.state?.qid) : indexOf(heldUid);
+    ctx.queueController.setItems(
+      snapshot.items,
+      playingIndex >= 0 ? playingIndex : snapshot.currentIndex,
+    );
+    ctx.metadata.queueShuffled = snapshot.shuffled;
+    this.patchPlayingIndex(ctx);
+    if (snapshot.shuffled !== ctx.queue.shuffle) {
+      // Shuffle was switched since; the restored list has to follow the setting.
+      this.reorderQueue(ctx, ctx.queue.shuffle ? 'shuffle' : 'unshuffle', {
+        keepCurrent: true,
+        shuffleUpcoming: true,
+      });
+    }
     this.deps.notifier.notifyQueueUpdated(zoneId, ctx.queue.items.length);
     this.log.debug('queue undo', { zoneId, total: ctx.queue.items.length });
     return true;

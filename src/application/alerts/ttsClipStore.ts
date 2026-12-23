@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { probeAlertDurationSeconds } from '@/application/alerts/alertClipDuration';
 import type { AlertMediaResource } from '@/application/alerts/types';
 
@@ -37,7 +37,20 @@ export async function storeTtsClip(request: TtsClipRequest): Promise<AlertMediaR
   const abs = path.join(CACHE_DIR, filename);
   await fs.mkdir(CACHE_DIR, { recursive: true });
   if (!(await exists(abs))) {
-    await fs.writeFile(abs, await request.produce());
+    const audio = await request.produce();
+    if (!audio.length) {
+      throw new Error('the TTS backend returned no audio');
+    }
+    // Written aside and renamed, so a second request for the same text, or a crash half way, never
+    // finds part of a clip under the final name — it would be replayed from the cache for good.
+    const partial = path.join(CACHE_DIR, `.${filename}.${randomUUID()}.tmp`);
+    try {
+      await fs.writeFile(partial, audio);
+      await fs.rename(partial, abs);
+    } catch (err) {
+      await fs.rm(partial, { force: true });
+      throw err;
+    }
   }
   const probeDuration = request.probeDuration ?? probeAlertDurationSeconds;
   return {
@@ -61,10 +74,10 @@ export function buildClipTitle(text: string): string {
   return text.length > MAX_TITLE_CHARS ? `${text.slice(0, MAX_TITLE_CHARS - 3)}…` : text;
 }
 
+/** An empty file is not a clip; it is what a failed write used to leave behind. */
 async function exists(filePath: string): Promise<boolean> {
   try {
-    await fs.access(filePath);
-    return true;
+    return (await fs.stat(filePath)).size > 0;
   } catch {
     return false;
   }

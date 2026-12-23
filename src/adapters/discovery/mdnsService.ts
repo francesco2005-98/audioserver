@@ -26,7 +26,13 @@ export class MdnsService implements MdnsPort {
   private instance: Bonjour | null = null;
 
   private get bonjour(): Bonjour {
-    this.instance ??= new Bonjour();
+    // Without a callback the library throws a failed answer (the network being down when a query
+    // is replied to), from inside a socket callback where nothing can catch it.
+    this.instance ??= new Bonjour({}, (error: unknown) => {
+      this.log.debug('mdns response failed', {
+        message: error instanceof Error ? error.message : String(error),
+      });
+    });
     return this.instance;
   }
 

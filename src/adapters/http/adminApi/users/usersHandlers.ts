@@ -1,8 +1,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { ComponentLogger } from '@/shared/logging/logger';
 import type { ConfigPort } from '@/ports/ConfigPort';
+import type { AdminSessionStore } from '@/adapters/http/adminApi/auth/adminSessionStore';
 import type { Route } from '@/adapters/http/adminApi/routeTypes';
-import { hasAdminUser, listUsers, removeUser, saveUser } from '@/application/auth/localUsers';
+import { listUsers, removeUser, saveUser } from '@/application/auth/localUsers';
 
 const MAX_CREDENTIAL_LENGTH = 128;
 const USERNAME_PATTERN = /^[A-Za-z0-9._@-]{1,64}$/;
@@ -10,6 +11,8 @@ const USERNAME_PATTERN = /^[A-Za-z0-9._@-]{1,64}$/;
 export type UsersHandlerDeps = {
   log: ComponentLogger;
   configPort: ConfigPort;
+  /** Ends a user's admin sessions once their access or password changed. */
+  sessionStore?: Pick<AdminSessionStore, 'revokeUser'>;
   readJsonBody: (req: IncomingMessage, res: ServerResponse, maxBytes?: number) => Promise<unknown>;
   sendJson: (res: ServerResponse, status: number, body: unknown) => void;
 };
@@ -22,9 +25,9 @@ export type UsersHandlerDeps = {
  * account can stream but not log into the admin UI — which is what a household
  * member should get.
  *
- * Passwords are never returned. They are stored in the clear (Subsonic's
- * salted-token login requires a recoverable secret, see {@link UserAccount}), so
- * not echoing them back keeps them out of browser caches, logs and screenshots.
+ * Passwords are never returned. They are stored encrypted but recoverable (Subsonic's
+ * salted-token login needs the original, see {@link UserAccount}), so not echoing them
+ * back keeps them out of browser caches, logs and screenshots.
  */
 export function buildUsersRoutes(deps: UsersHandlerDeps): Route[] {
   return [
@@ -87,8 +90,12 @@ async function handleUpsert(
     deps.sendJson(res, 400, { error: 'credential-too-long', max: MAX_CREDENTIAL_LENGTH });
     return;
   }
-  if (typeof body.password !== 'string' && !existing?.password) {
+  if (body.password === '' || (typeof body.password !== 'string' && !existing?.password)) {
     deps.sendJson(res, 400, { error: 'password-required' });
+    return;
+  }
+  if (body.admin === false && isLastAdmin(deps.configPort, username)) {
+    refuseLastAdmin(res, deps);
     return;
   }
 
@@ -101,6 +108,13 @@ async function handleUpsert(
     // login will not overwrite it.
     source: 'local',
   });
+
+  if (typeof body.password === 'string') {
+    // Whoever changes their own password keeps the session they did it with.
+    deps.sessionStore?.revokeUser(username, req);
+  } else if (body.admin === false) {
+    deps.sessionStore?.revokeUser(username);
+  }
 
   deps.log.info('user saved', { username });
   handleList(res, deps);
@@ -118,21 +132,32 @@ async function handleDelete(
     return;
   }
 
-  // Removing the last admin would leave nobody able to configure the server, and
-  // in standalone mode nothing else can let an operator back in.
-  const remainingAdmins = users.filter(
-    (user) => user?.admin === true && user?.username?.trim() !== wanted,
-  ).length;
-  const paired = deps.configPort.getConfig().system?.audioserver?.paired === true;
-  if (remainingAdmins === 0 && hasAdminUser(deps.configPort) && !paired) {
-    deps.sendJson(res, 409, {
-      error: 'last-admin',
-      message: 'Cannot remove the only admin account while no Miniserver pairing exists',
-    });
+  if (isLastAdmin(deps.configPort, wanted)) {
+    refuseLastAdmin(res, deps);
     return;
   }
 
   await removeUser(deps.configPort, wanted);
+  deps.sessionStore?.revokeUser(wanted);
   deps.log.info('user removed', { username: wanted });
   handleList(res, deps);
+}
+
+/**
+ * Whether this account is the only admin left.
+ *
+ * The admin API asks for a login only while an admin account exists, so losing the last one does
+ * not lock the operator out: it opens the whole API, first-run setup included, to everyone on the
+ * network. A Miniserver pairing does not change that, so it is no exception.
+ */
+function isLastAdmin(configPort: ConfigPort, username: string): boolean {
+  const admins = listUsers(configPort).filter((user) => user.admin);
+  return admins.length === 1 && admins[0]?.username === username;
+}
+
+function refuseLastAdmin(res: ServerResponse, deps: UsersHandlerDeps): void {
+  deps.sendJson(res, 409, {
+    error: 'last-admin',
+    message: 'This is the only admin account. Create another admin first.',
+  });
 }

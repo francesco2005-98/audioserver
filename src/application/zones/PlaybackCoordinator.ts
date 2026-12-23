@@ -16,6 +16,7 @@ import { computePreferredPlaybackSettings } from '@/application/playback/policie
 import { applyPreferredPlaybackSettings } from '@/application/playback/PlaybackSettingsApplier';
 import { buildPlaybackPlan } from '@/application/playback/buildPlaybackPlan';
 import { executePlaybackPlan } from '@/application/playback/executePlaybackPlan';
+import { beginStart, noteStop } from '@/application/playback/startOrder';
 import { resolvePlaybackSource } from '@/application/playback/sourceResolver';
 import type { ProviderKind } from '@/application/playback/types/PlaybackPlan';
 import { OutputRouter } from '@/application/zones/OutputRouter';
@@ -319,6 +320,10 @@ export class PlaybackCoordinator {
     playbackSource: PlaybackSource,
     metadata?: PlaybackMetadata,
   ): void {
+    if (label === 'airplay' || label === 'dlna' || label === 'bluetooth') {
+      // Somebody started an input while a queue was still being built; that queue comes too late.
+      this.playRequest.supersede(zoneId);
+    }
     // Align the engine output format with the target output's preferred format BEFORE starting.
     this.alignOutputFormat(zoneId, metadata?.audiopath ?? label);
     handlePlayInputSource({
@@ -464,7 +469,12 @@ export class PlaybackCoordinator {
     metadata?: PlaybackMetadata,
     options?: { skipExternalStop?: boolean; startAtSec?: number },
   ): Promise<PlaybackSession | null> {
+    const isCurrent = beginStart(ctx);
     this.crossfade.clear(ctx.id);
+    if (ctx.queueController.current()?.audiopath === audiopath) {
+      // From here on the row under the cursor has been played; see isCursorOnUnplayedFollower.
+      delete ctx.metadata.queueCursorUnplayed;
+    }
     const hasRadioParadise =
       this.radioParadise.isRadioParadiseAudiopath(audiopath) ||
       this.radioParadise.isRadioParadiseAudiopath(metadata?.audiopath ?? '') ||
@@ -578,7 +588,12 @@ export class PlaybackCoordinator {
       log: this.log,
       zoneAudioPrefs: this.zoneAudioPrefs,
       startAtSec,
+      isCurrent,
     });
+    if (!session && !isCurrent()) {
+      // Overtaken, not failed: whoever came later owns the zone and its state.
+      return null;
+    }
     if (!session) {
       this.audioManager.clearPlayRequest(ctx.id);
       const report =
@@ -782,11 +797,20 @@ export class PlaybackCoordinator {
     if (!ctx) {
       return;
     }
+    if (command === 'stop' || command === 'off') {
+      this.playRequest.abortStart(zoneId);
+      noteStop(ctx);
+    }
     if (command === 'next' || command === 'previous' || command === 'queueplus' || command === 'queueminus') {
       const currentAudiopath = ctx.queueController.current()?.audiopath ?? ctx.state.audiopath ?? '';
       if (this.radioParadise.isRadioParadiseAudiopath(currentAudiopath) && this.radioParadise.canSkip(ctx.id)) {
         const delta = command === 'previous' || command === 'queueminus' ? -1 : 1;
-        void this.queueAdvance.radioParadiseSkip(ctx, delta);
+        this.queueAdvance.radioParadiseSkip(ctx, delta).catch((error) => {
+          this.log.warn('radio paradise skip failed', {
+            zoneId,
+            message: error instanceof Error ? error.message : String(error),
+          });
+        });
         return;
       }
     }

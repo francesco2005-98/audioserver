@@ -25,7 +25,10 @@ export function createAlertHandlers(alerts: AlertsPort) {
 async function audioGroupedAlertImpl(alerts: AlertsPort, command: string) {
   const parts = splitCommand(command);
   const type = (parts[2] ?? '').toLowerCase();
-  const offIndex = parts.findIndex((part) => part === 'off' || part === 'stop');
+  // An announcement carries free text, and "stop" is a perfectly good one.
+  const offIndex = parts.findIndex(
+    (part, index) => (part === 'off' || part === 'stop') && (type !== 'tts' || index === 3),
+  );
   const hasOff = offIndex !== -1;
   const zonesIndex = hasOff ? offIndex + 1 : 3;
   const zonesPart = parts[zonesIndex] ?? '';
@@ -236,7 +239,7 @@ function resolveUploadPath(input: string): string | null {
   }
 
   const candidate = path.resolve(alertsCacheRoot, ...safeSegments);
-  if (!candidate.startsWith(alertsCacheRoot)) {
+  if (!candidate.startsWith(`${alertsCacheRoot}${path.sep}`)) {
     return null;
   }
   return candidate;

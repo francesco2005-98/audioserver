@@ -8,6 +8,8 @@ import { createLogger } from '@/shared/logging/logger';
 // each fetched separately and concatenated, mirroring how the official server
 // handles up to ~400 characters.
 const MAX_TTS_CHUNK_CHARS = 200;
+/** An announcement nobody has heard by now is no longer worth waiting for. */
+const REQUEST_TIMEOUT_MS = 12_000;
 
 export class GoogleTtsProvider implements TtsProvider {
   private readonly log = createLogger('Alerts', 'GoogleTts');
@@ -55,6 +57,7 @@ export class GoogleTtsProvider implements TtsProvider {
             'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122 Safari/537.36',
           Accept: '*/*',
         },
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
       const contentType = res.headers.get('content-type') ?? '';
       if (!res.ok || !contentType.includes('audio')) {

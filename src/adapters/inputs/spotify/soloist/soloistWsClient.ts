@@ -106,6 +106,9 @@ export function readTrack(item: SoloistItem | undefined): {
   };
 }
 
+/** How long an accepted connection gets to become a WebSocket before it is tried afresh. */
+const HANDSHAKE_TIMEOUT_MS = 5000;
+
 /**
  * The control channel of one zone's Soloist.
  *
@@ -136,24 +139,35 @@ export class SoloistWsClient extends EventEmitter {
     const deadline = Date.now() + timeoutMs;
     // The process takes a moment to bind, so a refusal means "not yet" rather than "not there".
     // Giving up on the first one killed the process that was starting.
-    while (Date.now() < deadline) {
+    while (Date.now() < deadline && !this.closed) {
       if (await this.tryConnect(this.port)) {
         return true;
       }
       await new Promise((resolve) => setTimeout(resolve, 250));
     }
-    this.log.warn('soloist never answered on its control port', {
-      zoneId: this.zoneId,
-      port: this.port,
-    });
+    if (!this.closed) {
+      this.log.warn('soloist never answered on its control port', {
+        zoneId: this.zoneId,
+        port: this.port,
+      });
+    }
     return false;
   }
 
   private tryConnect(port: number): Promise<boolean> {
     return new Promise((resolve) => {
-      const socket = new WebSocket(`ws://127.0.0.1:${port}`);
+      const socket = new WebSocket(`ws://127.0.0.1:${port}`, {
+        handshakeTimeout: HANDSHAKE_TIMEOUT_MS,
+      });
       let settled = false;
       socket.on('open', () => {
+        if (this.closed) {
+          // Given up on while this was opening; nobody would ever close it again.
+          settled = true;
+          socket.close();
+          resolve(false);
+          return;
+        }
         this.socket = socket;
         settled = true;
         this.log.debug('soloist control channel open', { zoneId: this.zoneId, port });
@@ -171,6 +185,10 @@ export class SoloistWsClient extends EventEmitter {
         }
       });
       socket.on('close', () => {
+        if (this.socket !== socket) {
+          // An attempt that never opened. There was no connection to have lost.
+          return;
+        }
         this.socket = null;
         if (!this.closed) {
           this.emit('disconnected');
@@ -218,12 +236,18 @@ export class SoloistWsClient extends EventEmitter {
     if (this.loggedIn) {
       return true;
     }
+    if (this.closed) {
+      return false;
+    }
     return new Promise((resolve) => {
       const done = (ok: boolean): void => {
         clearTimeout(timer);
         this.off('event', onEvent);
+        this.off('closed', onClosed);
         resolve(ok);
       };
+      const onClosed = (): void => done(false);
+      this.once('closed', onClosed);
       const onEvent = (event: SoloistStateEvent): void => {
         if (event.type === 'auth_state' && event.logged_in === true) {
           done(true);
@@ -335,12 +359,18 @@ export class SoloistWsClient extends EventEmitter {
     if (this.active) {
       return true;
     }
+    if (this.closed) {
+      return false;
+    }
     return new Promise((resolve) => {
       const done = (ok: boolean): void => {
         clearTimeout(timer);
         this.off('event', onEvent);
+        this.off('closed', onClosed);
         resolve(ok);
       };
+      const onClosed = (): void => done(false);
+      this.once('closed', onClosed);
       const onEvent = (): void => {
         if (this.active) {
           done(true);
@@ -361,9 +391,11 @@ export class SoloistWsClient extends EventEmitter {
     return this.send('deactivate');
   }
 
+  /** Let go of the process. Whoever is still waiting on it is answered now, with a no. */
   public close(): void {
     this.closed = true;
     this.socket?.close();
     this.socket = null;
+    this.emit('closed');
   }
 }

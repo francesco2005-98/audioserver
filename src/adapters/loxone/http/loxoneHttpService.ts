@@ -23,6 +23,14 @@ import type { ZoneManagerFacade } from '@/application/zones/createZoneManager';
 import type { ConfigPort } from '@/ports/ConfigPort';
 
 const LOXONE_MAX_COMMAND_BYTES = 16 * 1024 * 1024;
+/** Uploaded alert sounds are the largest thing sent here. */
+const LOXONE_MAX_BODY_BYTES = 64 * 1024 * 1024;
+
+class BodyTooLargeError extends Error {
+  constructor() {
+    super('request body too large');
+  }
+}
 
 interface ServerRuntime {
   definition: LoxoneServerOptions;
@@ -115,7 +123,11 @@ export class LoxoneHttpService {
           name: definition.name,
           message,
         });
-        res.writeHead(500, { 'Content-Type': 'application/json' });
+        if (res.headersSent) {
+          res.destroy();
+          return;
+        }
+        res.writeHead(error instanceof BodyTooLargeError ? 413 : 500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'loxone-http-internal-error' }));
       });
     };
@@ -289,11 +301,16 @@ export class LoxoneHttpService {
     });
     try {
       const response = await this.processor.execute(command);
-      connection.sendUTF(response);
+      // Commands can outlive the socket; an answer to a closed one has nowhere to go.
+      if (connection.connected) {
+        connection.sendUTF(response);
+      }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       this.log.error('ws handler error', { name: definition.name, msg });
-      connection.sendUTF('');
+      if (connection.connected) {
+        connection.sendUTF('');
+      }
     }
   }
 
@@ -309,7 +326,12 @@ export class LoxoneHttpService {
 
   private async readBody(req: IncomingMessage): Promise<Buffer | undefined> {
     const chunks: Buffer[] = [];
+    let total = 0;
     for await (const chunk of req) {
+      total += (chunk as Buffer).length;
+      if (total > LOXONE_MAX_BODY_BYTES) {
+        throw new BodyTooLargeError();
+      }
       chunks.push(chunk as Buffer);
     }
 

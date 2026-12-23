@@ -127,7 +127,13 @@ export function dispatchOutputs(
         .filter((t) => t.type === previousOutputType)
         .forEach((t) => {
           try {
-            void t.stop((payload as PlaybackSession) ?? null);
+            Promise.resolve(t.stop((payload as PlaybackSession) ?? null)).catch((error: unknown) => {
+              log.debug('failed to stop previous output', {
+                zoneId: ctx.id,
+                type: previousOutputType,
+                message: error instanceof Error ? error.message : String(error),
+              });
+            });
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             log.debug('failed to stop previous output', {

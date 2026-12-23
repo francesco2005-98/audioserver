@@ -256,7 +256,9 @@ export function createPlaylistEditHandlers(
             log.debug('removeById: could not resolve position', { arg });
             return buildResponse(command, 'playlist', [{ action: 'failed' }]);
           }
-          contentManager.removeLocalPlaylistItem(playlistId, position);
+          if (!contentManager.removeLocalPlaylistItem(playlistId, position)) {
+            return buildResponse(command, 'playlist', [{ action: 'failed' }]);
+          }
           notifier.notifyPlaylistChanged({
             action: 'update',
             playlistid: encodedId,
@@ -286,7 +288,9 @@ export function createPlaylistEditHandlers(
             // after the source is removed; if moving backward, target stays at targetPos.
             toPos = targetPos > fromPos ? targetPos - 1 : targetPos;
           }
-          contentManager.moveLocalPlaylistItem(playlistId, fromPos, toPos);
+          if (!contentManager.moveLocalPlaylistItem(playlistId, fromPos, toPos)) {
+            return buildResponse(command, 'playlist', [{ action: 'failed' }]);
+          }
           notifier.notifyPlaylistChanged({
             action: 'update',
             playlistid: encodedId,

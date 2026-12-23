@@ -29,6 +29,7 @@ function clampVolume(value: unknown): number {
 export class GroupManager {
   private readonly log = createLogger('Groups', 'Manager');
   private readonly lastSyncAt = new Map<number, number>();
+  private readonly pendingSync = new Map<number, NodeJS.Timeout>();
   private notifier: NotifierPort;
   private zoneManager: ZoneManagerFacade | null = null;
   private readonly airplayGroup: AirplayGroupCoordinator;
@@ -56,7 +57,11 @@ export class GroupManager {
         case 'remove': {
           this.log.info('group removed', context);
           if (record?.members?.length) {
-            void this.airplayGroup.stopGroupMembers(record.leader, record.members);
+            this.logFailure(
+              'airplay group stop failed',
+              leader,
+              this.airplayGroup.stopGroupMembers(record.leader, record.members),
+            );
             const membersToStop = record.members.filter((memberId) => memberId !== record.leader);
             membersToStop.forEach((memberId) => {
               try {
@@ -152,11 +157,31 @@ export class GroupManager {
     const now = Date.now();
     const last = this.lastSyncAt.get(leader) ?? 0;
     if (now - last < 1000) {
-      this.log.debug('airplay group sync skipped (debounced)', { leader, delayMs: now - last });
+      this.log.debug('airplay group sync postponed (debounced)', { leader, delayMs: now - last });
+      // Not dropped: the change that came in now is the newest one, and nothing else will bring it.
+      if (!this.pendingSync.has(leader)) {
+        const timer = setTimeout(() => {
+          this.pendingSync.delete(leader);
+          if (getGroupByLeader(leader)) {
+            this.syncAirplayGroup(leader);
+          }
+        }, 1000 - (now - last));
+        timer.unref?.();
+        this.pendingSync.set(leader, timer);
+      }
       return;
     }
     this.lastSyncAt.set(leader, now);
-    void this.airplayGroup.syncCurrentGroup(leader);
+    this.logFailure('airplay group sync failed', leader, this.airplayGroup.syncCurrentGroup(leader));
+  }
+
+  private logFailure(message: string, leader: number, work: Promise<unknown>): void {
+    Promise.resolve(work).catch((error) => {
+      this.log.warn(message, {
+        leader,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    });
   }
 
   private buildGroupPayload(record: GroupRecord): AudioSyncGroupPayload | null {
@@ -242,37 +267,28 @@ export class GroupManager {
 
     const currentGroupVolume =
       players.reduce((acc, p) => acc + p.volume, 0) / Math.max(players.length, 1);
-    let remainingDelta = clampVolume(target) - currentGroupVolume;
+    let delta = clampVolume(target) - currentGroupVolume;
+    let movable = players;
 
-    // Iteratively redistribute lost delta.
-    for (let i = 0; i < 10; i += 1) {
-      let lostDelta = 0;
-      const unclamped: number[] = [];
-      const nextVolumes: number[] = [];
-      players.forEach((p, idx) => {
-        const proposed = p.volume + remainingDelta;
-        const clamped = clampVolume(proposed);
-        nextVolumes[idx] = clamped;
-        if (clamped !== proposed) {
-          lostDelta += proposed - clamped;
+    // Each round moves the players that still can, and hands what the others could not take to them.
+    while (movable.length && Math.abs(delta) >= 0.0001) {
+      let lost = 0;
+      const next: typeof players = [];
+      for (const player of movable) {
+        const proposed = player.volume + delta;
+        player.volume = Math.min(100, Math.max(0, proposed));
+        if (player.volume === proposed) {
+          next.push(player);
         } else {
-          unclamped.push(idx);
+          lost += proposed - player.volume;
         }
-      });
-
-      players.forEach((p, idx) => {
-        p.volume = nextVolumes[idx] ?? 0;
-      });
-
-      if (Math.abs(lostDelta) < 0.0001 || !unclamped.length) {
-        break;
       }
-
-      remainingDelta = lostDelta / unclamped.length;
+      movable = next;
+      delta = movable.length ? lost / movable.length : 0;
     }
 
     players.forEach((p) => {
-      this.setZoneVolume(p.id, p.volume);
+      this.setZoneVolume(p.id, clampVolume(p.volume));
     });
     this.broadcastGroupState();
   }
@@ -309,7 +325,7 @@ export class GroupManager {
       return;
     }
     if (record.source === 'manual') {
-      void this.unpersistGroup(record.leader);
+      this.logFailure('group not removed from config', record.leader, this.unpersistGroup(record.leader));
     }
   }
 
@@ -318,7 +334,11 @@ export class GroupManager {
     const { changed } = upsertGroup(record);
     if (changed) {
       if (record.source === 'manual' && record.externalId) {
-        void this.persistGroup(record.leader, record.members, record.externalId);
+        this.logFailure(
+          'group not saved to config',
+          record.leader,
+          this.persistGroup(record.leader, record.members, record.externalId),
+        );
       }
       // Stop members that were removed compared to previous state; keep leader playing.
       if (previous) {
@@ -327,7 +347,11 @@ export class GroupManager {
         prevMembers.forEach((memberId) => {
           if (memberId === record.leader) return;
           if (!nextMembers.has(memberId)) {
-            void this.airplayGroup.stopGroupMembers(record.leader, [memberId]);
+            this.logFailure(
+              'airplay group stop failed',
+              record.leader,
+              this.airplayGroup.stopGroupMembers(record.leader, [memberId]),
+            );
             try {
               this.zones.handleCommand(memberId, 'stop');
             } catch (error) {
@@ -355,6 +379,19 @@ export class GroupManager {
       } else {
         cfg.groups.audioGroups.push(entry);
       }
+      // A zone is in one group; the ones it was taken from must not come back at the next start.
+      const taken = new Set([leader, ...members]);
+      cfg.groups.audioGroups = cfg.groups.audioGroups
+        .map((group) =>
+          group === entry
+            ? group
+            : { ...group, members: group.members.filter((zoneId) => !taken.has(zoneId)) },
+        )
+        .filter(
+          (group) =>
+            group === entry ||
+            (!taken.has(group.leader) && group.members.some((zoneId) => zoneId !== group.leader)),
+        );
     });
   }
 

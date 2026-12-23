@@ -449,11 +449,12 @@ export class AudioStreamHandler {
       intervalOverride ?? audioOutputSettings.httpIcyInterval ?? 0,
     );
     let bytesUntilMeta = interval;
+    let ok = true;
 
     const writeMetadata = () => {
       const meta = this.buildIcyBlock(session);
       if (meta) {
-        res.write(meta);
+        ok = res.write(meta);
       }
     };
 
@@ -462,7 +463,7 @@ export class AudioStreamHandler {
       while (offset < chunk.length) {
         const remaining = bytesUntilMeta;
         const toWrite = Math.min(remaining, chunk.length - offset);
-        res.write(chunk.subarray(offset, offset + toWrite));
+        ok = res.write(chunk.subarray(offset, offset + toWrite));
         offset += toWrite;
         bytesUntilMeta -= toWrite;
         if (bytesUntilMeta <= 0) {
@@ -470,6 +471,8 @@ export class AudioStreamHandler {
           bytesUntilMeta = interval;
         }
       }
+      // A listener that stopped reading holds the source back instead of filling our memory.
+      if (!ok) audioStream.pause();
     };
 
     const dispose = () => {
@@ -482,6 +485,7 @@ export class AudioStreamHandler {
       }
     };
 
+    res.on('drain', () => audioStream.resume());
     audioStream.on('data', onData);
     audioStream.on('end', () => res.end());
     audioStream.on('close', () => res.end());
@@ -825,7 +829,7 @@ export class AudioStreamHandler {
       });
       this.cleanupSyncEntry(entry);
     });
-    audioStream.on('end', () => this.cleanupSyncEntry(entry));
+    audioStream.on('end', () => this.cleanupSyncEntry(entry, { flush: true }));
     audioStream.on('close', () => this.cleanupSyncEntry(entry));
 
     this.syncStreams.set(syncId, entry);
@@ -934,7 +938,13 @@ export class AudioStreamHandler {
     }
   }
 
-  private cleanupSyncEntry(entry: SyncStreamEntry): void {
+  /**
+   * Ends the entry and its clients' responses.
+   *
+   * With `flush`, for a source that played out, each client first gets what is still queued for
+   * it: up to a few megabytes, which is the end of the track.
+   */
+  private cleanupSyncEntry(entry: SyncStreamEntry, options: { flush?: boolean } = {}): void {
     clearTimeout(entry.timeoutId);
     if (entry.idleCleanupId) {
       clearTimeout(entry.idleCleanupId);
@@ -953,6 +963,11 @@ export class AudioStreamHandler {
     entry.postStartHistoryBytes = 0;
     entry.postStartHistoryUntil = 0;
     entry.clients.forEach((client) => {
+      if (options.flush && client.attached && !client.passThrough.destroyed && !client.res.destroyed) {
+        // The pipe to the response ends it once this has drained.
+        client.passThrough.end();
+        return;
+      }
       if (!client.res.writableEnded) {
         client.res.end();
       }

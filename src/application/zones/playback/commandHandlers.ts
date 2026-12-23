@@ -5,6 +5,7 @@ import {
   getZoneDefaultVolume,
 } from '@/application/zones/helpers/stateHelpers';
 import { isQueueDrivenInput } from '@/application/zones/playback/guards';
+import { isCursorOnUnplayedFollower } from '@/application/zones/playback/queueOps';
 import { mapZoneCommandToIntent } from '@/application/zones/playback/commandIntents';
 import type { VolumeCommandIntent } from '@/application/zones/playback/types';
 import type { ComponentLogger } from '@/shared/logging/logger';
@@ -175,7 +176,13 @@ function handlePlayResume(
             coordinator.dropUnplayableQueueItem(ctx, current.audiopath);
           }
         }
-      })();
+      })().catch((error) => {
+        coordinator.log.warn('resume fallback failed', {
+          zoneId,
+          audiopath: fallbackAudiopath,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      });
     }
     // Don't synchronously set mode='play' here: onPlayerStarted relies on
     // ctx.state.mode === 'stop' to detect a fresh start and apply the
@@ -280,7 +287,8 @@ function handlePosition(
     void coordinator.playerCommand(zoneId, 'seek', { position: posSeconds });
     return;
   }
-  const current = ctx.queueController.current();
+  // With the playing row removed from the queue, the cursor is on a track that is not sounding yet.
+  const current = isCursorOnUnplayedFollower(ctx) ? null : ctx.queueController.current();
   const audiopath = current?.audiopath ?? ctx.state.audiopath ?? '';
   if (!audiopath || coordinator.audioHelpers.isRadioAudiopath(audiopath, current?.audiotype ?? ctx.state.audiotype)) {
     return;

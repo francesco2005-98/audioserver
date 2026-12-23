@@ -6,6 +6,8 @@ import type { LineInIngestRegistry } from '@/adapters/inputs/linein/lineInIngest
 import { LINEIN_INGEST_HIGH_WATER_MARK } from '@/domain/config/lineIn';
 
 const PATH_PREFIX = '/ingest/';
+/** About five seconds of stereo PCM. Past that nobody is reading, and the audio is stale anyway. */
+const MAX_UNREAD_BYTES = 1024 * 1024;
 
 export class LineInIngestWebSocket {
   private readonly log = createLogger('Http', 'LineInIngestWs');
@@ -52,6 +54,11 @@ export class LineInIngestWebSocket {
       if (!isBinary) {
         return;
       }
+      // A source keeps sending while no zone plays it. Holding the socket back would only move
+      // the queue to the sender, and the listener who arrives later would hear the past.
+      if (source.writableEnded || source.writableLength >= MAX_UNREAD_BYTES) {
+        return;
+      }
       const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
       source.write(chunk);
     });
@@ -80,7 +87,14 @@ export class LineInIngestWebSocket {
       return null;
     }
     const rawId = rawPath.slice(PATH_PREFIX.length);
-    const inputId = decodeURIComponent(rawId || '').trim();
+    let inputId: string;
+    try {
+      inputId = decodeURIComponent(rawId || '').trim();
+    } catch {
+      // `/ingest/%` is not valid encoding. This runs in an 'upgrade' event, where a throw is an
+      // uncaught exception and ends the server.
+      return null;
+    }
     const normalizedId = normalizeLineInInputId(inputId);
     return normalizedId || null;
   }

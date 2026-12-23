@@ -77,9 +77,19 @@ export class InputSourceConfigurator {
   /**
    * The generic input controller: turns an input's callbacks into zone playback.
    * Shared by AirPlay, the DLNA renderer input and Bluetooth — none is protocol-specific.
+   *
+   * Transport is honoured only while the zone is still `owner`'s. A sender can hold its session
+   * open long after the zone moved on (a queue play started after the zone was stopped never tells
+   * it), and its late TEARDOWN, pause or progress report then arrives for a zone that is playing
+   * something else; acting on it there would stop that, or move its clock. Only a start is exempt:
+   * that is how an input takes a zone over.
    */
-  private buildInputController(): AirplayController {
+  private buildInputController(owner: 'airplay' | 'dlna' | 'bluetooth'): AirplayController {
     const { playback } = this.deps;
+    const ownsZone = (zoneId: number): boolean => {
+      const activeInput = this.deps.zoneRepo.get(zoneId)?.activeInput;
+      return !activeInput || activeInput === owner;
+    };
     return {
       startPlayback: (zoneId, label, source, metadata) => {
         playback.playInputSource(zoneId, label, source, metadata);
@@ -90,40 +100,38 @@ export class InputSourceConfigurator {
       updateCover: (zoneId, cover) => playback.updateInputCover(zoneId, cover),
       updateVolume: (zoneId, volume) => playback.updateInputVolume(zoneId, volume),
       updateTiming: (zoneId, elapsed, duration) => {
-        playback.updateInputTiming(zoneId, elapsed, duration);
+        if (ownsZone(zoneId)) {
+          playback.updateInputTiming(zoneId, elapsed, duration);
+        }
       },
-      pausePlayback: (zoneId) => playback.pauseInputSource(zoneId),
-      resumePlayback: (zoneId) => playback.resumeInputSource(zoneId),
+      pausePlayback: (zoneId) => {
+        if (ownsZone(zoneId)) {
+          playback.pauseInputSource(zoneId);
+        }
+      },
+      resumePlayback: (zoneId) => {
+        if (ownsZone(zoneId)) {
+          playback.resumeInputSource(zoneId);
+        }
+      },
       stopPlayback: (zoneId) => {
-        playback.stopInputSource(zoneId);
+        if (ownsZone(zoneId)) {
+          playback.stopInputSource(zoneId);
+        }
       },
     };
   }
 
   private configureAirplay(): void {
-    const controller = this.buildInputController();
-    this.deps.inputsPort.configureAirplay({
-      ...controller,
-      // A sender ending its session gives the room back only if the room is still AirPlay's. A
-      // phone can hold its session open long after the zone moved on (a queue play started after
-      // the zone was stopped never tells AirPlay), and its TEARDOWN then arrives for a zone that
-      // is playing something else; stopping it there would end that and wipe its input mode.
-      stopPlayback: (zoneId) => {
-        const activeInput = this.deps.zoneRepo.get(zoneId)?.activeInput;
-        if (activeInput && activeInput !== 'airplay') {
-          return;
-        }
-        controller.stopPlayback(zoneId);
-      },
-    });
+    this.deps.inputsPort.configureAirplay(this.buildInputController('airplay'));
   }
 
   private configureDlna(): void {
-    this.deps.inputsPort.configureDlna(this.buildInputController());
+    this.deps.inputsPort.configureDlna(this.buildInputController('dlna'));
   }
 
   private configureBluetooth(): void {
-    this.deps.inputsPort.configureBluetooth(this.buildInputController());
+    this.deps.inputsPort.configureBluetooth(this.buildInputController('bluetooth'));
   }
 
   private configureSpotify(): void {
