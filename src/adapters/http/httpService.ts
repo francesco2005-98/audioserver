@@ -357,9 +357,9 @@ export class HttpService {
     req: IncomingMessage,
     res: ServerResponse,
   ): Promise<void> {
-    this.applyCors(res);
-
     const pathname = this.normalizePath(req.url ?? '/');
+
+    this.applyCors(res, pathname);
 
     // The admin screen's own polling and assets would bury what Loxone Config sends.
     if (
@@ -551,13 +551,21 @@ export class HttpService {
     socket.destroy();
   }
 
-  private applyCors(res: ServerResponse): void {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader(
-      'Access-Control-Allow-Methods',
-      'GET,POST,PUT,PATCH,DELETE,OPTIONS',
-    );
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  private applyCors(res: ServerResponse, pathname: string): void {
+    // The Loxone command dialect (`/audio/...`) runs unauthenticated on this shared gateway so
+    // LAN devices and the Miniserver can reach it. Those clients are not browsers and do not read
+    // CORS, whereas a wildcard `Access-Control-Allow-Origin` here would let any web page a user
+    // visits read command responses — including `audio/cfg/diagnosis` — cross-origin. The admin UI
+    // drives these same routes same-origin, which needs no CORS, so the wildcard is withheld for
+    // this surface and kept for the API/admin routes that peer-switching legitimately uses.
+    if (!(pathname === '/audio' || pathname.startsWith('/audio/'))) {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader(
+        'Access-Control-Allow-Methods',
+        'GET,POST,PUT,PATCH,DELETE,OPTIONS',
+      );
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    }
     res.setHeader('Cache-Control', 'no-cache');
   }
 

@@ -212,6 +212,7 @@ import './squeezeliteMemberPause.test';
 import './mixedGroupFanout.test';
 import './loxoneZoneProjection.test';
 import './loxoneConnection.test';
+import './securityHardening.test';
 import './timezone.test';
 import './spotifyRedirect.test';
 import './soloistDiscovery.test';

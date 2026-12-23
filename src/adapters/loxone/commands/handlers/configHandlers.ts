@@ -134,7 +134,12 @@ export function createConfigHandlers(config: LoxoneHttpConfig, options: ConfigHa
     diagnosis: handler(async (command) => {
       try {
         const cfg = configPort.getConfig();
-        return buildResponse(command, 'diagnosis', cfg ?? {});
+        // This surface is reachable on the LAN gateway without authentication (it mirrors
+        // the Loxone command dialect for devices), so the raw config — which carries the
+        // user store and every service credential — must not go out verbatim. The values
+        // are encrypted at rest, but topology plus ciphertext is still more than a
+        // diagnosis needs, so strip anything secret-shaped before answering.
+        return buildResponse(command, 'diagnosis', redactConfigSecrets(cfg ?? {}));
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         return buildResponse(command, 'diagnosis', {
@@ -495,4 +500,51 @@ function extractPlayerNameUpdates(payload: unknown): Array<{ zoneId: number; nam
     deduped.set(update.zoneId, update.name);
   }
   return Array.from(deduped.entries()).map(([zoneId, name]) => ({ zoneId, name }));
+}
+
+/** The placeholder a redacted secret is replaced with, so the diagnosis still shows the
+ *  key existed without disclosing its value. */
+export const REDACTED_PLACEHOLDER = '[redacted]';
+
+/**
+ * Keys whose value is a credential, matched case-insensitively anywhere in the key name.
+ * Deliberately broad: a diagnosis never needs any of these, so over-redacting is the safe
+ * side of the trade-off. Public, non-secret identifiers that the UI needs to read back
+ * (a Spotify application's client id) are exempt below.
+ */
+const SECRET_KEY_PATTERN =
+  /(password|passwd|secret|token|refresh|credential|cookie|apikey|api_key|privatekey|private_key|authhash|auth_hash|sessionkey|session_key)/i;
+
+/** Keys that look secret-shaped but are public identifiers a diagnosis should keep. */
+const SECRET_KEY_EXCEPTIONS = /^(clientid|client_id)$/i;
+
+/**
+ * Deep-copy a value with every credential-shaped field replaced by {@link REDACTED_PLACEHOLDER}.
+ *
+ * Used for the unauthenticated `audio/cfg/diagnosis` response. Never mutates the input, so the
+ * live config is untouched. Arrays and nested objects are walked; non-object values pass through.
+ */
+export function redactConfigSecrets<T>(value: T, seen: WeakSet<object> = new WeakSet()): T {
+  if (Array.isArray(value)) {
+    return value.map((entry) => redactConfigSecrets(entry, seen)) as unknown as T;
+  }
+  if (!value || typeof value !== 'object') {
+    return value;
+  }
+  // Guard against a cyclic config graph so redaction cannot recurse forever.
+  if (seen.has(value as object)) {
+    return value;
+  }
+  seen.add(value as object);
+  const result: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (SECRET_KEY_PATTERN.test(key) && !SECRET_KEY_EXCEPTIONS.test(key)) {
+      // Keep empty/absent values legible rather than claiming a secret where there is none.
+      result[key] =
+        entry === undefined || entry === null || entry === '' ? entry : REDACTED_PLACEHOLDER;
+      continue;
+    }
+    result[key] = redactConfigSecrets(entry, seen);
+  }
+  return result as T;
 }
