@@ -98,7 +98,8 @@
         "somafm": "SomaFM",
         "on": "on",
         "off": "off",
-        "active": "{{count}} sources active"
+        "active": "{{count}} sources active",
+        "active_one": "{{count}} source active"
       },
       "tunein": {
         "title": "TuneIn",
@@ -167,6 +168,13 @@
           "streamPlaceholder": "https://example.com/stream.mp3",
           "coverLabel": "Cover image URL",
           "coverPlaceholder": "https://example.com/logo.jpg"
+        },
+        "feedback": {
+          "loadFailed": "Failed to load custom streams",
+          "added": "Station added",
+          "addFailed": "Failed to add stream",
+          "removed": "Station removed",
+          "removeFailed": "Failed to remove stream"
         }
       },
       "validation": {
@@ -197,7 +205,8 @@
         "indexed": "indexed",
         "empty": "empty",
         "notScanned": "not scanned",
-        "sources": "{{count}} sources · {{tracks}} tracks total"
+        "sources": "{{count}} sources · {{tracks}} tracks total",
+        "sources_one": "{{count}} source · {{tracks}} tracks total"
       },
       "local": {
         "title": "Local library",
@@ -340,7 +349,8 @@
         "pageOf": "Page {{page}} of {{pages}}",
         "title": "Browse and manage",
         "desc": "Everything indexed on this server. Select items to remove them from disk.",
-        "emptyShare": "Nothing indexed on this share yet. Run a scan to index its audio files."
+        "emptyShare": "Nothing indexed on this share yet. Run a scan to index its audio files.",
+        "confirmMessage_one": "{{scope}} ({{count}} track) will be permanently deleted from this server's music folder. This cannot be undone."
       },
       "sources": {
         "aria": "Music source",
@@ -862,7 +872,30 @@
     "signIn": "Sign in",
     "signingIn": "Signing in",
     "remember": "Remember 30 days",
-    "needHelp": "Need help?"
+    "needHelp": "Need help?",
+    "errors": {
+      "pairingFirst": "Authentication starts after pairing is complete.",
+      "notConfigured": "The Miniserver is not configured yet.",
+      "miniserverChanged": "The Miniserver has a new address that is not confirmed yet. Sign in with an account of this server and confirm it under Zones.",
+      "tooManyAttempts": "Too many failed attempts. Try again in {{seconds}} seconds.",
+      "invalidCredentials": "Invalid username or password.",
+      "notAdmin": "This user is not an admin account.",
+      "unreachable": "Cannot reach the Miniserver right now. Check the network and that it is running.",
+      "unreachableAt": "Cannot reach the Miniserver at {{host}}. Check the network and that it is running.",
+      "unexpectedData": "The Miniserver answered with unexpected sign-in data.",
+      "protocol": "Sign-in error: {{message}}",
+      "enterBoth": "Enter username and password.",
+      "signInFirst": "Please sign in to continue.",
+      "failed": "Unable to sign in right now.",
+      "enterUsername": "Enter a username.",
+      "enterPassword": "Enter a password.",
+      "badSession": "Signed in, but the server's session answer was invalid.",
+      "badSetup": "The account was created, but the server's answer was invalid.",
+      "alreadySetUp": "An admin account already exists. Reload the page to sign in.",
+      "invalidUsername": "A username may hold up to 64 letters, digits, dots, hyphens and underscores.",
+      "invalidPassword": "This password cannot be used. It may be too long."
+    },
+    "reauth": "Please sign in again. The server restarted or your session expired."
   },
   "logs": {
     "eyebrow": "System logs",
@@ -1116,7 +1149,21 @@
       "uploading": "Uploading…",
       "drop": "Drop MP3 here",
       "dropHint": "or click to upload",
-      "revert": "Revert to original"
+      "revert": "Revert to original",
+      "names": {
+        "alarm": "Alarm",
+        "firealarm": "Fire alarm",
+        "bell": "Bell",
+        "buzzer": "Buzzer",
+        "wecker": "Wake-up alarm",
+        "clock": "Clock"
+      },
+      "play": "Play {{name}}",
+      "pause": "Pause {{name}}",
+      "position": "{{name}} playback position",
+      "updated": "Alert sound replaced",
+      "restored": "Original alert sound restored",
+      "retry": "Retry"
     },
     "updates": {
       "eyebrow": "Status",
@@ -1187,12 +1234,6 @@
       "serverRestartManualMessage": "The new code is installed. Restart the AudioServer service to load it.",
       "serverUpdateFailedTitle": "Server update failed",
       "serverUpdateFailedMessage": "Failed to update server",
-      "componentUpdateConfirm": "Update component?",
-      "componentUpdateMessage": "Update {{name}} to v{{version}}? This runs npm install on the AudioServer.",
-      "componentUpdatedTitle": "Component updated",
-      "componentUpdatedMessage": "{{name}} is now {{version}}. Restart services if needed.",
-      "componentUpdateFailedTitle": "Component update failed",
-      "componentUpdateFailedDefault": "Failed to update {{name}}",
       "needsCore": "Needs server {{version}}",
       "needsCoreTitle": "A newer version is available, but it only works on server {{version}} or later. Update the server core first, then come back here.",
       "consoleTooOld": "This server works best with Admin UI {{version}} or later. Update to get everything it offers.",
@@ -1289,10 +1330,17 @@
       "servers": "Audioserver",
       "serverCurrent": "current",
       "signOut": "Sign out"
-    }
+    },
+    "accountMenu": "Account menu",
+    "notSignedIn": "Not signed in"
   },
   "tabs": {
-    "ariaLabel": "Admin navigation"
+    "ariaLabel": "Admin navigation",
+    "setup": "Setup",
+    "content": "Content",
+    "access": "Access",
+    "zones": "Zones",
+    "logs": "Logs"
   },
   "zones": {
     "eyebrow": "Zones",
@@ -1406,6 +1454,15 @@
     "extensionWaiting": "Serial {{serial}}. The Miniserver has been told about it. In Loxone Config, run the Tree Turbo search of this Audioserver, pair the extension and deploy the project. Its zones show up here afterwards. If it does not appear in the search, the Loxone window lists what the Miniserver asked under “Commands without an answer”.",
     "extensionFailedTitle": "Could not add the extension",
     "extensionRemoveFailedTitle": "Could not remove the extension",
+    "extensionInUse": "Loxone Config has put zones on this extension. Remove it there and deploy the project.",
+    "extensionNotFound": "This extension no longer exists.",
+    "extensionNoSerial": "The Audioserver has no valid serial to derive one from. Check it in the Loxone window.",
+    "miniserverChanged": {
+      "title": "The Miniserver has a new address",
+      "message": "It used to be {{from}} and now reports from {{to}}. Playback goes on, but logins with Loxone users stay blocked until you confirm the address. Only confirm it if you changed it yourself.",
+      "confirm": "Confirm address",
+      "failedTitle": "Could not confirm the address"
+    },
     "extensionLimitTitle": "Extension limit reached",
     "extensionLimitMessage": "Maximum of {{max}} extensions reached.",
     "extensionDefaultName": "Stereo Extension {{index}}",
@@ -1586,7 +1643,8 @@
       "snapcast": "Snapcast",
       "castSnapcast": "Cast (Snapcast)",
       "streamPrefix": "Stream: {{id}}",
-      "unknownClient": "Unknown client"
+      "unknownClient": "Unknown client",
+      "maPlayerGroup": "Player group"
     },
     "spotify": {
       "connectTitle": "Spotify Connect",
@@ -1784,7 +1842,10 @@
       "volumeCard": "Always the sound card",
       "volumeSoftware": "Always in software",
       "volumeHook": "Run the volume script"
-    }
+    },
+    "loading": "Loading zones…",
+    "loadFailed": "Could not load the zones",
+    "retry": "Try again"
   },
   "access": {
     "eyebrow": "Access",
@@ -1821,7 +1882,7 @@
         "name": "Loxone Audio Server",
         "purpose": "A complete Loxone Audioserver implementation: it integrates fully into your Loxone setup and behaves like the real thing.",
         "waiting": "On — waiting to pair",
-        "hint": "Switch this on under Players, by choosing Loxone integrated."
+        "hint": "Switch this on under Zones, by choosing Loxone integrated."
       },
       "webdav": {
         "name": "Network drive",
@@ -2094,6 +2155,17 @@
       "action": "Move",
       "title": "Move this speaker?",
       "message": "{{name}} stops being this server’s. It offers itself to every server on the network again, and you claim it on the one you want."
-    }
+    },
+    "loading": "Loading devices…"
+  },
+  "crash": {
+    "title": "Something went wrong",
+    "unknown": "Unexpected error",
+    "reload": "Reload page",
+    "copy": "Copy error",
+    "hint": "If this keeps happening, open the browser console and share the stack trace."
+  },
+  "common": {
+    "select": "Select…"
   }
 }

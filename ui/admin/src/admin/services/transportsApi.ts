@@ -235,11 +235,9 @@ export async function discoverSqueezeliteClients(): Promise<SqueezeliteClient[]>
 }
 
 export async function discoverMusicAssistantPlayers(bridgeId?: string): Promise<MusicAssistantPlayerDiscovery> {
-  const url = new URL(`${API_BASE}/transports/musicassistant/devices`, window.location.origin);
-  if (bridgeId && bridgeId.trim()) {
-    url.searchParams.set('bridgeId', bridgeId.trim());
-  }
-  const target = url.pathname + url.search;
+  // Built on the base as it is: that may be a peer's absolute url, whose host has to survive.
+  const base = `${API_BASE}/transports/musicassistant/devices`;
+  const target = bridgeId?.trim() ? `${base}?bridgeId=${encodeURIComponent(bridgeId.trim())}` : base;
   const payload = await requestJson<MusicAssistantPlayerResponse>(target, {
     errorMessage: 'Failed to discover Music Assistant players',
   });

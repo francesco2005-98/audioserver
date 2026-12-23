@@ -67,7 +67,11 @@ export function useArtistRecords(
       content
         .search(name, { kinds: ['album'], services: [service], limit: SEARCH })
         .then((result) => result.items.album ?? [])
-        .catch((): ContentItem[] => []);
+        .catch((): ContentItem[] => {
+          // Not an answer. Forgotten, so the next visit asks again instead of showing no records.
+          cache.delete(key);
+          return [];
+        });
     cache.set(key, lookup);
     void lookup.then((albums) => {
       if (live) {

@@ -169,7 +169,7 @@ export default function Shell({
                 onClick={() => menuOpenable && setAccountMenuOpen((prev) => !prev)}
                 aria-haspopup={menuOpenable ? 'menu' : undefined}
                 aria-expanded={menuOpenable ? accountMenuOpen : undefined}
-                aria-label={menuOpenable ? 'Account menu' : 'Not signed in'}
+                aria-label={menuOpenable ? t('shell.accountMenu') : t('shell.notSignedIn')}
                 disabled={!menuOpenable}
               >
                 <span className="user-pill__avatar" aria-hidden="true">

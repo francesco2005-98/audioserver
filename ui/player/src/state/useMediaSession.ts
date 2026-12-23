@@ -127,11 +127,13 @@ export function useMediaSession(zone: ApiZoneState | null): void {
     if (!session || zoneId === undefined) {
       return;
     }
-    setHandler(session, 'play', () => void api.play(zoneId));
-    setHandler(session, 'pause', () => void api.pause(zoneId));
-    setHandler(session, 'stop', () => void api.stop(zoneId));
-    setHandler(session, 'previoustrack', () => void api.previous(zoneId));
-    setHandler(session, 'nexttrack', () => void api.next(zoneId));
+    // A refused key press has nowhere to be shown; the zone's own state already says what is true.
+    const ignore = (): undefined => undefined;
+    setHandler(session, 'play', () => void api.play(zoneId).catch(ignore));
+    setHandler(session, 'pause', () => void api.pause(zoneId).catch(ignore));
+    setHandler(session, 'stop', () => void api.stop(zoneId).catch(ignore));
+    setHandler(session, 'previoustrack', () => void api.previous(zoneId).catch(ignore));
+    setHandler(session, 'nexttrack', () => void api.next(zoneId).catch(ignore));
     // Absent rather than a no-op when the source cannot seek: an unregistered action is how
     // the platform knows not to draw a scrubber it cannot honour.
     setHandler(
@@ -140,7 +142,7 @@ export function useMediaSession(zone: ApiZoneState | null): void {
       seekable
         ? (details) => {
             if (typeof details.seekTime === 'number') {
-              void api.seek(zoneId, details.seekTime);
+              void api.seek(zoneId, details.seekTime).catch(ignore);
             }
           }
         : null,

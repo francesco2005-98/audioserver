@@ -8,7 +8,6 @@ import {
   importServerConfig,
   reinitializeServer,
   updateAdminUi,
-  updateComponentPackage,
   updateCrossfadeSec,
   updatePlayer,
   updateServer,
@@ -188,7 +187,6 @@ export default function SetupView(): JSX.Element {
     checking: updatesChecking,
     checkedAt: updatesCheckedAt,
     recheck,
-    patchComponentLatest,
     pendingUpdatesFocus,
     clearUpdatesFocus,
   } = useUpdateCheck();
@@ -207,7 +205,6 @@ export default function SetupView(): JSX.Element {
   const [adminUiUpdateRelease, setAdminUiUpdateRelease] = React.useState<string | null>(null);
   const [serverUpdating, setServerUpdating] = React.useState(false);
   const [serverUpdatedAt, setServerUpdatedAt] = React.useState<string | null>(null);
-  const [componentUpdatingByName, setComponentUpdatingByName] = React.useState<Record<string, boolean>>({});
   const [setupTab, setSetupTab] = React.useState<SetupTabKey>('config');
   const { displayed: displayedSetupTab, isLeaving: setupPanelLeaving } = useSubPanelTransition(setupTab, 200);
   const [diagnosticsCopied, setDiagnosticsCopied] = React.useState(false);
@@ -296,10 +293,12 @@ export default function SetupView(): JSX.Element {
   usePolling(pollPairing, { delay: 5000, enabled: pairingEnabled, immediate: false });
 
   // Sync config when pairing state changes (from status endpoint)
+  // One read per status answer: keyed on `data` itself, a status older than the config would have
+  // each read trigger the next until the following status poll.
+  const configPaired = Boolean(data?.config?.system?.audioserver?.paired);
   React.useEffect(() => {
     if (!status) return;
     const statusPaired = Boolean(status.paired);
-    const configPaired = Boolean(data?.config?.system?.audioserver?.paired);
     if (statusPaired === configPaired) return;
 
     let cancelled = false;
@@ -315,7 +314,7 @@ export default function SetupView(): JSX.Element {
     return () => {
       cancelled = true;
     };
-  }, [status, data]);
+  }, [status, configPaired]);
 
   const configuredMacId = data?.config?.system?.audioserver?.macId ?? '';
   const mixedGroupConfigured = data?.config?.groups?.mixedGroupEnabled;
@@ -796,39 +795,6 @@ export default function SetupView(): JSX.Element {
         </div>
       </div>
     );
-  }
-
-  async function handleComponentUpdate(name: string, latest: string | null): Promise<void> {
-    if (!latest || componentUpdatingByName[name]) return;
-
-    const ok = await confirm({
-      title: t('setup.updates.componentUpdateConfirm'),
-      message: t('setup.updates.componentUpdateMessage', { name, version: latest }),
-      confirmLabel: t('setup.updates.update'),
-      cancelLabel: t('setup.updates.uiUpdateCancel'),
-    });
-    if (!ok) return;
-
-    setComponentUpdatingByName((prev) => ({ ...prev, [name]: true }));
-    try {
-      const result = await updateComponentPackage(name, latest);
-      await pollStatus();
-      const installedVersion = result.installed ?? latest;
-      if (installedVersion) patchComponentLatest(name, installedVersion);
-      pushAlert({
-        tone: 'success',
-        title: t('setup.updates.componentUpdatedTitle'),
-        message: t('setup.updates.componentUpdatedMessage', { name, version: result.installed ? `v${result.installed}` : t('setup.updates.updated') }),
-      });
-    } catch (err) {
-      pushAlert({
-        tone: 'error',
-        title: t('setup.updates.componentUpdateFailedTitle'),
-        message: err instanceof Error ? err.message : t('setup.updates.componentUpdateFailedDefault', { name }),
-      });
-    } finally {
-      setComponentUpdatingByName((prev) => ({ ...prev, [name]: false }));
-    }
   }
 
   async function handleEventSoundFileUpload(file: File | null): Promise<void> {
@@ -2247,14 +2213,6 @@ export default function SetupView(): JSX.Element {
                       <span className="setup-component-row__versions">
                         <strong>v{row.installed}</strong> → v{row.latest}
                       </span>
-                      <button
-                        type="button"
-                        className="setup-btn setup-btn--primary"
-                        disabled={Boolean(componentUpdatingByName[row.name])}
-                        onClick={() => void handleComponentUpdate(row.name, row.latest)}
-                      >
-                        {componentUpdatingByName[row.name] ? t('setup.updates.updating') : t('setup.updates.update')}
-                      </button>
                     </div>
                   ))}
               </div>

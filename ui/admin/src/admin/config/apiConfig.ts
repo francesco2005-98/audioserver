@@ -48,6 +48,11 @@ export function buildAdminBaseForHost(host: string): string {
   return `http://${host}:${ADMIN_HTTP_PORT}/admin/api`;
 }
 
+/** Origin of the server being administered: the peer's when one is selected, else this page's. */
+export function serverOrigin(): string {
+  return isRemoteBase() ? new URL(API_BASE).origin : window.location.origin;
+}
+
 /** Hostname of the server the active base currently talks to (the origin when same-origin). */
 export function activeApiHost(): string | null {
   if (isRemoteBase(API_BASE)) {

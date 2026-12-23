@@ -6,7 +6,7 @@
  * `recents.changed`). Those events are deliberately contentless — a paged queue can hold thousands
  * of entries, so the stream says "yours is stale" and leaves the re-read to whoever is showing one.
  *
- * One page each. This face shows a rail and a sheet, not a database browser: fifty entries is more
+ * One page each — the queue as far as a page past the entry playing. This face shows a rail and a sheet, not a database browser: fifty entries is more
  * than anyone scrolls in a sheet, and paging past that is a technical-player affordance.
  *
  * Whether a *given track* is a favourite is not here — the heart is the same state in both faces,
@@ -15,6 +15,7 @@
  */
 import { useApi } from '@/state/ServerContext';
 import { useZoneCollection } from '@/state/useZoneCollection';
+import { readQueueAhead } from '@/lib/queue';
 import type { ApiFavorite, ApiQueue, ApiRecentItem } from '@/api/types';
 
 const PAGE = 50;
@@ -43,7 +44,7 @@ export function useQueue(
 ): { queue: ApiQueue; refresh: () => void } {
   const api = useApi();
   const { data, refresh } = useZoneCollection<ApiQueue>(
-    (id) => api.getQueue(id, 0, PAGE),
+    (id) => readQueueAhead((start, limit) => api.getQueue(id, start, limit), PAGE),
     zoneId,
     'queue',
     [playing],

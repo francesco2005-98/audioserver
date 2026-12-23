@@ -161,11 +161,14 @@ export function QueueSheet({
   onBrowse: () => void;
 }) {
   const api = useApi();
+  /* The queue is the leader's, and so is everything done to it: sent to a follower, an entry's id means
+     nothing and a pause takes that one room out of the group. */
+  const ownerId = cur.leader?.id ?? zone.id;
   const at = queue.currentIndex ?? -1;
   const ahead = at >= 0 ? queue.items.slice(at + 1) : queue.items;
   const numbered = oneRecord(queue.items);
   const toggle = (): void => {
-    void (cur.isPlaying ? api.pause(zone.id) : api.play(zone.id));
+    void (cur.isPlaying ? api.pause(ownerId) : api.play(ownerId));
   };
 
   /*
@@ -205,7 +208,7 @@ export function QueueSheet({
       document.removeEventListener('pointerup', up);
       document.removeEventListener('pointercancel', up);
       row.style.translate = '';
-      const target = under(upEvent.clientX, upEvent.clientY);
+      const target = upEvent.type === 'pointercancel' ? null : under(upEvent.clientX, upEvent.clientY);
       setDragId(null);
       setOverId(null);
       if (!target) {
@@ -219,7 +222,7 @@ export function QueueSheet({
       }
       // Dragged down: land *after* the row under the pointer, i.e. before the one below it.
       const before = to > from ? list[to + 1]?.id : target;
-      void api.queueMove(zone.id, id, before);
+      void api.queueMove(ownerId, id, before);
     };
     document.addEventListener('pointermove', move);
     document.addEventListener('pointerup', up);
@@ -247,18 +250,18 @@ export function QueueSheet({
         </div>
       )}
 
-      <Sec label={ahead.length > 0 ? `up next · ${ahead.length}` : 'up next'}>
+      <Sec label={ahead.length > 0 ? `up next · ${Math.max(ahead.length, queue.total - at - 1)}` : 'up next'}>
         {ahead.length > 0 && (
           <>
             <button
               type="button"
               className="cx-qsec-act mono"
               data-on={cur.shuffle || undefined}
-              onClick={() => void api.setShuffle(zone.id, !cur.shuffle)}
+              onClick={() => void api.setShuffle(ownerId, !cur.shuffle)}
             >
               shuffle
             </button>
-            <button type="button" className="cx-qsec-act mono" onClick={() => void api.queueClear(zone.id)}>
+            <button type="button" className="cx-qsec-act mono" onClick={() => void api.queueClear(ownerId)}>
               clear
             </button>
           </>
@@ -279,8 +282,8 @@ export function QueueSheet({
               title={entryTitleOf(item)}
               sub={numbered ? '' : [item.artist, item.album].filter(Boolean).join(' — ')}
               {...(item.duration > 0 ? { meta: formatTime(item.duration) } : {})}
-              onPlay={() => void api.queuePlay(zone.id, item.id)}
-              onRemove={() => void api.queueRemove(zone.id, item.id)}
+              onPlay={() => void api.queuePlay(ownerId, item.id)}
+              onRemove={() => void api.queueRemove(ownerId, item.id)}
               qid={item.id}
               onGrip={ahead.length > 1 ? grip(item.id) : undefined}
               dragging={dragId === item.id}
@@ -313,8 +316,8 @@ export function QueueSheet({
                 sub={numbered ? '' : [item.artist, item.album].filter(Boolean).join(' — ')}
                 {...(item.duration > 0 ? { meta: formatTime(item.duration) } : {})}
                 past
-                onPlay={() => void api.queuePlay(zone.id, item.id)}
-                onRemove={() => void api.queueRemove(zone.id, item.id)}
+                onPlay={() => void api.queuePlay(ownerId, item.id)}
+                onRemove={() => void api.queueRemove(ownerId, item.id)}
               />
             ))}
           </div>

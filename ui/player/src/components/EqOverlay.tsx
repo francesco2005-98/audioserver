@@ -74,7 +74,12 @@ export function EqOverlay({ zoneId }: { zoneId: number }) {
   const commit = (next: number[]) => {
     setBands(next);
     // The reply is authoritative: a clamped value comes back different from what we sent.
-    void api.setEqualizer(zoneId, next).then(setBands).catch(() => undefined);
+    void api
+      .setEqualizer(zoneId, next)
+      .then(setBands)
+      // Refused: put back what the room is really set to rather than leaving a curve it does not have.
+      .catch(() => api.getEqualizer(zoneId).then((eq) => setBands(eq.bands)))
+      .catch(() => undefined);
   };
 
   /** Gain to a 0–100 y, with 0 dB at the middle and +6 dB at the top. */

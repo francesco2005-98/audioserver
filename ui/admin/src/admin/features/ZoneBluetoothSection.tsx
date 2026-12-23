@@ -89,6 +89,20 @@ export default function ZoneBluetoothSection({
     };
   }, [enabled]);
 
+  // Typed values are held here and stored on leaving the field. Every change is a save, and a save
+  // locks the inputs — stored per keystroke, a code came out as its first digit.
+  const [windowDraft, setWindowDraft] = React.useState(String(config?.discoverableSeconds ?? ''));
+  const [pinDraft, setPinDraft] = React.useState(config?.pin ?? '');
+  React.useEffect(() => {
+    setWindowDraft(String(config?.discoverableSeconds ?? ''));
+  }, [config?.discoverableSeconds]);
+  React.useEffect(() => {
+    setPinDraft(config?.pin ?? '');
+  }, [config?.pin]);
+  const blurOnEnter = (event: React.KeyboardEvent<HTMLInputElement>): void => {
+    if (event.key === 'Enter') event.currentTarget.blur();
+  };
+
   const update = (change: Partial<ZoneBluetoothConfig>): void => {
     onChange({ enabled: true, ...(config ?? {}), ...change });
   };
@@ -221,16 +235,15 @@ export default function ZoneBluetoothSection({
                   type="number"
                   inputMode="numeric"
                   className="zones-hub__input"
-                  value={config?.discoverableSeconds ?? ''}
+                  value={windowDraft}
                   placeholder="120"
                   disabled={saving}
-                  onChange={(event) =>
-                    update({
-                      discoverableSeconds: event.target.value
-                        ? Number(event.target.value)
-                        : undefined,
-                    })
-                  }
+                  onChange={(event) => setWindowDraft(event.target.value)}
+                  onKeyDown={blurOnEnter}
+                  onBlur={() => {
+                    const next = windowDraft ? Number(windowDraft) : undefined;
+                    if (next !== config?.discoverableSeconds) update({ discoverableSeconds: next });
+                  }}
                 />
                 <span className="zones-hub__num-suffix">s</span>
               </span>
@@ -242,10 +255,15 @@ export default function ZoneBluetoothSection({
               </div>
               <input
                 className="zones-hub__input"
-                value={config?.pin ?? ''}
+                value={pinDraft}
                 placeholder={t('zones.bluetooth.pinNone')}
                 disabled={saving}
-                onChange={(event) => update({ pin: event.target.value || undefined })}
+                onChange={(event) => setPinDraft(event.target.value)}
+                onKeyDown={blurOnEnter}
+                onBlur={() => {
+                  const next = pinDraft.trim() || undefined;
+                  if (next !== config?.pin) update({ pin: next });
+                }}
               />
             </div>
             <div className="zset-row">

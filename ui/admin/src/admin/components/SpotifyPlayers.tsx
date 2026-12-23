@@ -91,7 +91,7 @@ export function SpotifyPlayers(): React.ReactElement {
     void load();
   }, [load]);
 
-  const run = async (action: () => Promise<SoloistStatus>, okText?: string): Promise<void> => {
+  const run = async (action: () => Promise<SoloistStatus>, okText?: string): Promise<boolean> => {
     generation.current += 1;
     setBusy(true);
     setMessage(null);
@@ -100,8 +100,10 @@ export function SpotifyPlayers(): React.ReactElement {
       if (okText) {
         setMessage({ kind: 'ok', text: okText });
       }
+      return true;
     } catch (err) {
       setMessage({ kind: 'error', text: err instanceof Error ? err.message : String(err) });
+      return false;
     } finally {
       // Again on the way out, so a refresh that overlapped this action is dropped as well rather
       // than putting the state it read before the change back on screen.
@@ -223,7 +225,9 @@ export function SpotifyPlayers(): React.ReactElement {
                     className="content-btn content-btn--primary"
                     disabled={busy || apiKey.trim().length === 0}
                     onClick={() =>
-                      void run(() => saveSoloistSettings({ apiKey: apiKey.trim() })).then(() => {
+                      void run(() => saveSoloistSettings({ apiKey: apiKey.trim() })).then((saved) => {
+                        // A refused key stays in the field to be corrected.
+                        if (!saved) return;
                         setApiKey('');
                         setEditingKey(false);
                       })

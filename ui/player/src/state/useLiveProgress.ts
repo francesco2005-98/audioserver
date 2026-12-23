@@ -34,6 +34,9 @@ export function useLiveProgress(zone: ApiZoneState | null): number {
     if (!playing) {
       return;
     }
+    // A pause and its resume carry the same position, so the anchor above still dates from before the
+    // pause; without this the bar jumps ahead by however long the room was paused.
+    anchor.current.at = performance.now();
     const timer = setInterval(() => {
       const elapsed = (performance.now() - anchor.current.at) / 1000;
       setPosition(anchor.current.position + elapsed);

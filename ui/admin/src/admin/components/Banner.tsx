@@ -1,4 +1,5 @@
 import React from 'react';
+import i18n from '../i18n';
 import './Banner.css';
 
 export type BannerTone = 'info' | 'warn' | 'error';
@@ -83,7 +84,7 @@ export function Banner({ tone = 'info', title, message, actions, onDismiss }: Ba
         <button
           type="button"
           className="banner__close"
-          aria-label="Dismiss"
+          aria-label={i18n.t('alert.dismiss')}
           onClick={onDismiss}
         >
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">

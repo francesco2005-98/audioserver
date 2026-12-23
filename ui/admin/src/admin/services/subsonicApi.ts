@@ -1,5 +1,6 @@
-import { API_BASE } from '../config/apiConfig';
-import { authHeaders, credentialsMode } from '../config/apiConfig';
+import { API_BASE, authHeaders, credentialsMode } from '../config/apiConfig';
+import { serviceErrorText } from './errorText';
+import { emitAuthReset } from './http';
 
 /**
  * Everything the Subsonic panel needs, in one call. The server resolves the
@@ -71,8 +72,9 @@ function init(extra: RequestInit = {}): RequestInit {
 
 export async function getSubsonicStatus(): Promise<SubsonicStatus> {
   const res = await fetch(`${API_BASE}/subsonic/status`, init());
+  if (res.status === 401) emitAuthReset();
   if (!res.ok) {
-    throw new Error(`Failed to load Subsonic status (${res.status})`);
+    throw new Error(`${serviceErrorText('Failed to load Subsonic status')} (${res.status})`);
   }
   return (await res.json()) as SubsonicStatus;
 }
@@ -91,13 +93,14 @@ export async function updateSubsonicConfig(payload: SubsonicConfigPayload): Prom
       body: JSON.stringify(payload),
     }),
   );
+  if (res.status === 401) emitAuthReset();
   if (!res.ok) {
     const body = (await res.json().catch(() => null)) as
       | { error?: string; message?: string; [key: string]: unknown }
       | null;
     throw new SubsonicConfigError(
       body?.error ?? 'request-failed',
-      body?.message ?? `Failed to save Subsonic settings (${res.status})`,
+      body?.message ?? `${serviceErrorText('Failed to save Subsonic settings')} (${res.status})`,
       body ?? {},
     );
   }

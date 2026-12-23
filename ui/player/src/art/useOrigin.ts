@@ -74,7 +74,11 @@ export function useResolved(
         content
           .search(name, { kinds: [kind as ContentKind], services: [service], limit: 12 })
           .then((result) => pick(result.items[kind] ?? [], name, artist))
-          .catch(() => null);
+          .catch(() => {
+            // Not an answer. Forgotten, so the next time this record comes round it is asked again.
+            cache.delete(key);
+            return null;
+          });
       cache.set(key, lookup);
       void lookup.then((item) => {
         if (live) {

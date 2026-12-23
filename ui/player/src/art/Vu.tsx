@@ -183,10 +183,11 @@ export function VuPair({ zoneId, active, rate }: { zoneId: number; active: boole
   const left = useHands();
   const right = useHands();
   const shown = useRef({ l: VU_MIN, r: VU_MIN, at: 0, overL: 0, overR: 0 });
+  const step = useRef<() => void>(() => undefined);
 
   /* Every frame the stream sends: ease each needle toward its level, write the angle straight to the
      element. No dependency list on purpose — the hook re-renders per frame but hands back one object. */
-  useEffect(() => {
+  step.current = () => {
     const now = performance.now();
     const state = shown.current;
     const dt = Math.min(0.25, state.at ? (now - state.at) / 1000 : 0.033);
@@ -212,7 +213,25 @@ export function VuPair({ zoneId, active, rate }: { zoneId: number; active: boole
     };
     set(left, state.l, state.overL);
     set(right, state.r, state.overR);
-  });
+  };
+  useEffect(() => step.current());
+
+  /* A stopped room sends no more frames, so the needles have to be carried down to their rest — and an
+     over lamp that was lit has to be let go out — without them. */
+  useEffect(() => {
+    if (active) {
+      return undefined;
+    }
+    let frame = 0;
+    const settle = (): void => {
+      step.current();
+      const { l, r, overL, overR } = shown.current;
+      const lit = performance.now() - Math.max(overL, overR) < PEAK_HOLD_MS;
+      frame = l > VU_MIN || r > VU_MIN || lit ? requestAnimationFrame(settle) : 0;
+    };
+    frame = requestAnimationFrame(settle);
+    return () => cancelAnimationFrame(frame);
+  }, [active]);
 
   return (
     <div className="cx-vu">

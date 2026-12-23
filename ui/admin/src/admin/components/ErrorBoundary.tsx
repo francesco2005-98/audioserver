@@ -1,4 +1,6 @@
 import React from 'react';
+import i18n from '../i18n';
+import { copyText } from '../utils/clipboard';
 import InlineState from './InlineState';
 
 type ErrorBoundaryProps = {
@@ -24,7 +26,7 @@ export default class ErrorBoundary extends React.Component<ErrorBoundaryProps, E
 
   render(): React.ReactNode {
     if (!this.state.error) return this.props.children;
-    const message = this.state.error?.message || 'Unexpected error';
+    const message = this.state.error?.message || i18n.t('crash.unknown');
 
     return (
       <div className="tab-shell">
@@ -32,19 +34,19 @@ export default class ErrorBoundary extends React.Component<ErrorBoundaryProps, E
           <div className="card" style={{ maxWidth: 720, margin: '2rem auto' }}>
             <InlineState
               kind="error"
-              title="Something went wrong"
+              title={i18n.t('crash.title')}
               message={message}
-              action={{ label: 'Reload page', onClick: () => window.location.reload(), variant: 'primary' }}
+              action={{ label: i18n.t('crash.reload'), onClick: () => window.location.reload(), variant: 'primary' }}
               secondaryAction={{
-                label: 'Copy error',
+                label: i18n.t('crash.copy'),
                 onClick: () => {
-                  void navigator.clipboard?.writeText(message).catch(() => {});
+                  void copyText(message);
                 },
                 variant: 'secondary',
               }}
             />
             <div style={{ fontSize: 'var(--fs-md)', color: 'var(--text-muted)' }}>
-              If this keeps happening, open the browser console and share the stack trace.
+              {i18n.t('crash.hint')}
             </div>
           </div>
         </div>

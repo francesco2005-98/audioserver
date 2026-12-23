@@ -161,7 +161,7 @@ export function ArtApp() {
   const { queue } = useQueue(leader?.id ?? null, leader?.source?.id);
   const recents = useRecents(zone?.id ?? null);
   const favorites = useFavorites(zone?.id ?? null);
-  const { scenes, recall, save } = useScenes();
+  const { scenes, recall: recallScene, save } = useScenes();
 
   // The lock screen and the media keys follow the room this face controls — the leader,
   // which is where `useCur` already says playback lives.
@@ -364,6 +364,10 @@ export function ArtApp() {
    * a gesture with a shrug.
    */
   const [dropSaid, setDropSaid] = useState<string | null>(null);
+  /** A scene that did not start says so in the same place a refused drop does. */
+  const recall = (scene: (typeof scenes)[number]): void => {
+    void recallScene(scene).catch(() => setDropSaid('that scene did not start — a room in it may have gone'));
+  };
   const drag = useRoomDrag((payload, target) => {
     if (payload.kind === 'record') {
       void api
@@ -692,7 +696,7 @@ export function ArtApp() {
                   title: scene.name,
                   sub: scene.rooms.map((room) => room.name).join(' + '),
                   cover: scene.coverUrl,
-                  play: () => void recall(scene),
+                  play: () => recall(scene),
                 }))}
                 onBrowse={() => openBrowse()}
                 onSelect={select}
@@ -773,6 +777,8 @@ export function ArtApp() {
                     upNext={upNext}
                     upNextTotal={upNextTotal}
                     elsewhere={elsewhere}
+                    origin={origin}
+                    onOpenOrigin={openOrigin}
                   />
                 )}
               </Wall>
@@ -815,7 +821,7 @@ export function ArtApp() {
                   key: scene.id,
                   title: scene.name,
                   cover: scene.coverUrl,
-                  play: () => void recall(scene),
+                  play: () => recall(scene),
                 }))}
                 recents={recents.filter((item) => item.title || item.album).slice(0, 12).map((item) => ({
                   key: item.source,
