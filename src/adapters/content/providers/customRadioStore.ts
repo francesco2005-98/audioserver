@@ -73,6 +73,11 @@ export class CustomRadioStore {
     return false;
   }
 
+  /** Reads the file again next time, after something else replaced it. */
+  public reload(): void {
+    this.loading = null;
+  }
+
   /**
    * One load, shared by everyone who asks while it runs. Two of them side by side let the
    * later one replace the list after the earlier caller had already added to it.

@@ -10,6 +10,7 @@ import { AudioserverClientApiHandler } from '@/adapters/http/audioserverClientAp
 import { BeoremoteApiHandler } from '@/adapters/http/beoremote/beoremoteApiHandler';
 import type { NotifierPort } from '@/ports/NotifierPort';
 import type { ZoneManagerFacade } from '@/application/zones/createZoneManager';
+import type { BackupPort } from '@/ports/BackupPort';
 import type { ConfigPort } from '@/ports/ConfigPort';
 import type { RecentsManager } from '@/application/zones/recents/recentsManager';
 import type { FavoritesManager } from '@/application/zones/favorites/favoritesManager';
@@ -41,6 +42,7 @@ import type { WebdavServer } from '@/adapters/webdav/webdavServer';
  * depended on was to read a fifty-two field bag and follow each name by hand.
  */
 export type AdminSurfaceDeps = {
+    backup: BackupPort;
   /** Apple Music's management operations; see AppleMusicAdminPort. */
   appleMusicAdmin: AppleMusicAdminPort;
   /** Amazon Music's sign-in; see AmazonMusicAdminPort. */
@@ -141,6 +143,7 @@ export function createAdminApiDeps(
     mdnsPort: deps.mdnsPort,
     audioserverCorePeers: deps.audioserverCorePeers,
     alertFiles: deps.alertFiles,
+    backup: deps.backup,
     audioserverClientApi: services.audioserverClientApi,
     beoremoteApi: services.beoremoteApi,
     httpPort: services.httpPort,

@@ -223,6 +223,7 @@ import './updateCheck.test';
 import './coverArtTuneIn.test';
 import './tuneinPresets.test';
 import './mountDiagnostics.test';
+import './backup.test';
 import './auditHttpAuth.test';
 import './auditHttpBeoremote.test';
 import './auditHttpService.test';

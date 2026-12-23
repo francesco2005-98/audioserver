@@ -79,8 +79,6 @@ type Draft = {
 };
 
 const REFRESH_MS = 5_000;
-const INSTALL_COMMAND =
-  'curl -fsSL https://raw.githubusercontent.com/audioserver/audioserver-client/main/install.sh | sudo bash';
 
 /** Which panel of the device dialog is on screen. */
 type View =
@@ -593,16 +591,10 @@ export default function AudioserverClientsSection(): JSX.Element {
   return (
     <div className="audioserver-stack">
       {devices.length === 0 ? (
-        /* Nothing has registered: the install line is the only thing to do, so it is the screen. */
+        /* Nothing has registered, so how a device gets here is the screen. */
         <section className="audioserver-empty">
           <p className="audioserver-empty__title">{t('audioserverClients.emptyTitle')}</p>
           <p className="audioserver-empty__body">{t('audioserverClients.emptyBody')}</p>
-          <div className="audioserver-empty__cmd">
-            <code className="audioserver-install">{INSTALL_COMMAND}</code>
-            <div className="audioserver-install__row">
-              <CopyCommandButton />
-            </div>
-          </div>
           <p className="audioserver-empty__body">{t('audioserverClients.emptyHint')}</p>
         </section>
       ) : (
@@ -704,24 +696,6 @@ function withDraft(device: AudioserverDeviceView, draft: Draft): AudioserverDevi
       sources: draft.sources,
     },
   };
-}
-
-function CopyCommandButton(): JSX.Element {
-  const { t } = useTranslation();
-  const [copied, setCopied] = React.useState(false);
-  return (
-    <button
-      type="button"
-      className="setup-btn"
-      onClick={() => {
-        void copyText(INSTALL_COMMAND);
-        setCopied(true);
-        window.setTimeout(() => setCopied(false), 1600);
-      }}
-    >
-      {copied ? t('audioserverClients.copied') : t('audioserverClients.copyCommand')}
-    </button>
-  );
 }
 
 /* --------------------------------------------------------------- the tile -- */
@@ -2032,7 +2006,7 @@ function DeviceLog({ device }: { device: AudioserverDeviceView }): JSX.Element {
   );
 }
 
-/** How a device gets here in the first place: one line, pasted into a terminal. */
+/** How a device gets here in the first place. */
 function InstallModal({ open, onClose }: { open: boolean; onClose: () => void }): JSX.Element | null {
   const { t } = useTranslation();
   if (!open) return null;
@@ -2060,13 +2034,11 @@ function InstallModal({ open, onClose }: { open: boolean; onClose: () => void })
       </header>
       <div className="audioserver-modal__body">
         <p className="audioserver-fleet__desc">{t('audioserverClients.addBody')}</p>
-        <code className="audioserver-install">{INSTALL_COMMAND}</code>
         <p className="audioserver-note" style={{ padding: 0 }}>
           {t('audioserverClients.emptyHint')}
         </p>
       </div>
       <footer className="audioserver-modal__foot">
-        <CopyCommandButton />
         <button type="button" className="audioserver-modal__btn" onClick={onClose}>
           {t('audioserverClients.close')}
         </button>

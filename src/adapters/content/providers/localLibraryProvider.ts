@@ -36,6 +36,7 @@ import {
   type TrackFileRow,
   type TrackSourceFormat,
 } from '@/adapters/content/providers/localLibraryStore';
+import type { PlaylistBackup } from '@/ports/BackupPort';
 import type { PlaylistEntry } from '@/ports/ContentTypes';
 
 const FILE_TYPE_FOLDER = 1;
@@ -2078,6 +2079,14 @@ export class LocalLibraryProvider {
 
   public getPlaylistCount(): number {
     return this.store.listPlaylists(0, 0).total;
+  }
+
+  public exportPlaylists(): PlaylistBackup[] {
+    return this.store.exportPlaylists();
+  }
+
+  public replacePlaylists(playlists: PlaylistBackup[]): void {
+    this.store.replacePlaylists(playlists);
   }
 
   public createPlaylist(name: string): PlaylistEntry {

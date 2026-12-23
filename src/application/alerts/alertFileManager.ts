@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import { copyFile, mkdir, stat, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 
 export interface AlertFileInfo {
   id: string;
@@ -39,6 +39,11 @@ export async function listAlertFiles(): Promise<AlertFileInfo[]> {
     }),
   );
   return items;
+}
+
+/** The sound in use, for a backup. */
+export function readAlertFile(filename: string): Promise<Buffer> {
+  return readFile(resolve(ALERTS_DIR, filename));
 }
 
 export async function updateAlertFile(id: string, base64Data: string): Promise<void> {

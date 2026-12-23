@@ -563,6 +563,27 @@ export interface ApiUnknownEvent {
   type: string;
 }
 
+/** The server's scenes changed; read them again. */
+export type ApiScenesChangedEvent = {
+  type: 'scenes.changed';
+  count: number;
+};
+
+/** What played, in which rooms, at which volumes. Kept by the server for every player on it. */
+export type ApiScene = {
+  id: string;
+  /** What the person called it. */
+  name: string;
+  /** What played at capture, as a sub-line: "track — artist" or the source's own name. */
+  what: string;
+  /** The leader's `source.id` at capture — the opaque handle `play` accepts back. */
+  uri: string;
+  /** The leader's artwork at capture. May go stale; a stale sleeve still names the record. */
+  coverUrl: string;
+  /** Leader first, then the rooms playing along, each at the volume it had. */
+  rooms: Array<{ id: number; name: string; volume: number }>;
+};
+
 export type ApiEvent =
   | ApiServerSnapshotEvent
   | ApiZoneChangedEvent
@@ -570,4 +591,5 @@ export type ApiEvent =
   | ApiQueueChangedEvent
   | ApiFavoritesChangedEvent
   | ApiRecentsChangedEvent
+  | ApiScenesChangedEvent
   | ApiUnknownEvent;

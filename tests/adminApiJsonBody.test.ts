@@ -191,6 +191,11 @@ function createHandler(): AdminApiHandler {
     zoneAudioPrefs,
     mdnsPort: noopMdnsPort,
     audioserverCorePeers: new AudioserverCorePeerRegistry(noopMdnsPort),
+    backup: {
+      create: async () => Buffer.alloc(0),
+      stage: async () => undefined,
+      discardStaged: async () => undefined,
+    },
     alertFiles: {
       list: async () => [],
       update: async () => {

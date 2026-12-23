@@ -369,7 +369,7 @@ export function RoomsSheet({
     if (!name?.trim()) {
       return;
     }
-    save(leader, zones, name.trim());
+    void save(leader, zones, name.trim()).catch(() => setRejected(['That moment could not be saved.']));
   };
 
   /** What one strip offers, given where it stands. */
@@ -505,7 +505,13 @@ export function RoomsSheet({
                         </span>
                       </span>
                     </button>
-                    <button type="button" className="cx-desk-word mono" onClick={() => forget(scene.id)}>
+                    <button
+                      type="button"
+                      className="cx-desk-word mono"
+                      onClick={() =>
+                        void forget(scene.id).catch(() => setRejected(['That scene could not be removed.']))
+                      }
+                    >
                       forget
                     </button>
                   </div>

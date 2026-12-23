@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3';
+import type { PlaylistBackup } from '@/ports/BackupPort';
 import path from 'node:path';
 import { statSync } from 'node:fs';
 import { ensureDir, resolveDataDir } from '@/shared/utils/file';
@@ -1266,6 +1267,58 @@ export class LocalLibraryStore {
       `,
       )
       .all(id) as PlaylistItemRow[];
+  }
+
+  /** Every playlist with its entries, for a backup. */
+  public exportPlaylists(): PlaylistBackup[] {
+    const db = this.requireDb();
+    const rows = db
+      .prepare('SELECT id, name, created_at, updated_at FROM local_playlists ORDER BY id')
+      .all() as Array<Omit<PlaylistBackup, 'items'>>;
+    return rows.map((row) => ({
+      ...row,
+      items: this.getAllPlaylistItems(row.id).map((item) => ({
+        audiopath: item.audiopath,
+        title: item.title,
+        artist: item.artist,
+        album: item.album,
+        duration: item.duration,
+        cover: item.cover,
+        rel_path: item.rel_path,
+      })),
+    }));
+  }
+
+  /** Puts these playlists in place of all others. Ids are kept: favourites and scenes name them. */
+  public replacePlaylists(playlists: PlaylistBackup[]): void {
+    const db = this.requireDb();
+    db.transaction(() => {
+      db.exec('DELETE FROM local_playlist_items; DELETE FROM local_playlists;');
+      const addPlaylist = db.prepare(
+        'INSERT INTO local_playlists (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)',
+      );
+      const addItem = db.prepare(`
+        INSERT INTO local_playlist_items
+          (playlist_id, position, audiopath, title, artist, album, duration, cover, rel_path)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const playlist of playlists) {
+        addPlaylist.run(playlist.id, playlist.name, playlist.created_at, playlist.updated_at);
+        playlist.items.forEach((item, position) => {
+          addItem.run(
+            playlist.id,
+            position,
+            item.audiopath,
+            item.title,
+            item.artist,
+            item.album,
+            item.duration,
+            item.cover,
+            item.rel_path,
+          );
+        });
+      }
+    })();
   }
 
   public appendPlaylistItems(id: number, items: PlaylistItemInsert[]): number {

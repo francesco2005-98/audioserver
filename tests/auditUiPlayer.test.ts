@@ -252,3 +252,70 @@ test('player UI: the meters follow a client clock that runs faster than the serv
   assert.ok(rig.paint(rig.clock.now + 1000).loudness > 0);
   rig.unmount();
 });
+
+function sceneSetup(own: unknown[], server: unknown[] | null) {
+  class ApiError extends Error {
+    constructor(readonly status: number) {
+      super(String(status));
+    }
+  }
+  const storage = new Map([['audioserver.player.scenes', JSON.stringify(own)]]);
+  const calls: string[] = [];
+  let remote = server as Array<{ id: string }> | null;
+  const known = () => {
+    if (!remote) throw new ApiError(404);
+    return remote;
+  };
+  const api = {
+    getScenes: async () => [...known()],
+    addScene: async (scene: { id: string }) => {
+      const list = known();
+      if (scene.id === 'refused') throw new ApiError(400);
+      remote = [...list, scene];
+      return scene;
+    },
+    deleteScene: async (id: string) => {
+      remote = known().filter((scene) => scene.id !== id);
+    },
+    playScene: async (id: string) => void calls.push(`server ${id}`),
+    setGroup: async () => void calls.push('group'),
+    ungroup: async () => void calls.push('ungroup'),
+    setVolume: async (id: number, volume: number) => void calls.push(`volume ${id} ${volume}`),
+    play: async (id: number, uri: string) => void calls.push(`play ${id} ${uri}`),
+  };
+  const { SceneBook } = loadUi<{ SceneBook: new (storage: () => unknown) => any }>(
+    'player',
+    'state/sceneBook.ts',
+    { '@/api/client': { ApiError } },
+  );
+  const book = new SceneBook(() => ({
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => storage.set(key, value),
+    removeItem: (key: string) => storage.delete(key),
+  }));
+  return { book, api, calls, storage, ids: () => [...book.snapshot()].map((s: { id: string }) => s.id) };
+}
+
+const savedScene = (id: string) => ({ id, name: id, what: '', uri: 'x:1', coverUrl: '', rooms: [{ id: 3, name: 'K', volume: 30 }] });
+
+test('player UI: scenes of this browser move to the server, and one it refuses stays usable', async () => {
+  const { book, api, calls, storage, ids } = sceneSetup([savedScene('mine'), savedScene('refused')], [savedScene('theirs')]);
+  await book.refresh(api);
+  assert.deepEqual(ids(), ['theirs', 'mine', 'refused']);
+  assert.deepEqual(JSON.parse(storage.get('audioserver.player.scenes')!).map((s: { id: string }) => s.id), ['refused']);
+  await book.recall(api, savedScene('mine'));
+  await book.recall(api, savedScene('refused'));
+  assert.deepEqual(calls, ['server mine', 'ungroup', 'volume 3 30', 'play 3 x:1']);
+  await book.forget(api, 'refused');
+  await book.forget(api, 'mine');
+  assert.deepEqual(ids(), ['theirs']);
+  assert.equal(storage.has('audioserver.player.scenes'), false);
+});
+
+test('player UI: a server without scenes keeps them in the browser, as before', async () => {
+  const { book, api, ids, storage } = sceneSetup([savedScene('mine')], null);
+  await book.refresh(api);
+  await book.save(api, savedScene('new'));
+  assert.deepEqual(ids(), ['mine', 'new']);
+  assert.equal(JSON.parse(storage.get('audioserver.player.scenes')!).length, 2);
+});

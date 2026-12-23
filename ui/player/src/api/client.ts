@@ -33,6 +33,7 @@ import type {
   ApiReadyReport,
   ApiRecents,
   ApiRepeatMode,
+  ApiScene,
   ApiZoneEqualizer,
   ApiZoneState,
 } from './types';
@@ -258,6 +259,26 @@ export class ApiClient {
 
   movePlaylistItem(id: string, from: number, to: number): Promise<void> {
     return this.command('PATCH', `/playlists/${encodeURIComponent(id)}/items`, { from, to });
+  }
+
+  // --- scenes ----------------------------------------------------------------
+
+  async getScenes(): Promise<ApiScene[]> {
+    const { scenes } = await this.request<{ scenes: ApiScene[] }>('GET', '/scenes');
+    return scenes;
+  }
+
+  /** Storing the same id twice stores one scene, so an interrupted save can be repeated. */
+  addScene(scene: ApiScene): Promise<ApiScene> {
+    return this.request('POST', '/scenes', scene);
+  }
+
+  deleteScene(id: string): Promise<void> {
+    return this.command('DELETE', `/scenes/${encodeURIComponent(id)}`);
+  }
+
+  playScene(id: string): Promise<void> {
+    return this.command('POST', `/scenes/${encodeURIComponent(id)}/play`);
   }
 
   getQueue(zoneId: number, start = 0, limit = 100): Promise<ApiQueue> {
