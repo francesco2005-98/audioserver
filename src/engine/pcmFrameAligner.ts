@@ -30,6 +30,13 @@ export class PcmFrameAligner {
     return out;
   }
 
+  /** Hand over the start of the frame still being collected, and forget it. */
+  public takeRemainder(): Buffer | null {
+    const held = this.remainder;
+    this.remainder = null;
+    return held;
+  }
+
   public reset(): void {
     this.remainder = null;
   }

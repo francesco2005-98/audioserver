@@ -14,6 +14,8 @@ import { resolveCoverHost } from '@/shared/utils/net';
 
 const log = createLogger('Content', 'SpotifyAuth');
 
+const AUTH_HTTP_TIMEOUT_MS = 15_000;
+
 interface BuildLinkParams {
   /** Origin the admin UI was opened on, including port (`http://host:7090`). */
   callbackOrigin: string;
@@ -42,7 +44,36 @@ export function resolveSpotifyRedirectUri(cfg: AudioServerConfig, callbackOrigin
   if (fromCfg) {
     return fromCfg;
   }
-  return `${callbackOrigin.replace(/\/$/, '')}/callbacks/spotify/`;
+  return `${spotifyRedirectOrigin(callbackOrigin)}/callbacks/spotify/`;
+}
+
+/**
+ * Spotify rejects a plain-http redirect as insecure unless it is a loopback
+ * address, and it no longer accepts `localhost` at all. A LAN address therefore
+ * goes to https on the same port, which the gateway answers as well.
+ */
+export function spotifyRedirectOrigin(callbackOrigin: string): string {
+  let url: URL;
+  try {
+    url = new URL(callbackOrigin);
+  } catch {
+    return callbackOrigin.replace(/\/$/, '');
+  }
+  const host = url.hostname.toLowerCase();
+  if (url.protocol !== 'http:') {
+    return url.origin;
+  }
+  if (host === 'localhost') {
+    url.hostname = '127.0.0.1';
+    return url.origin;
+  }
+  if (host === '127.0.0.1' || host === '[::1]' || host.startsWith('127.')) {
+    return url.origin;
+  }
+  const port = url.port || '80';
+  url.protocol = 'https:';
+  url.port = port;
+  return url.origin;
 }
 
 export function buildSpotifyAuthLink(params: BuildLinkParams, configPort: ConfigPort): string {
@@ -249,6 +280,7 @@ async function exchangeCodeForToken(params: {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body,
+    signal: AbortSignal.timeout(AUTH_HTTP_TIMEOUT_MS),
   });
 
   if (!resp.ok) {
@@ -273,27 +305,57 @@ type SpotifyProfile = {
   country?: string;
 };
 
-async function loadSpotifyProfile(accessToken: string): Promise<SpotifyProfile> {
-  const resp = await fetch('https://api.spotify.com/v1/me', {
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      Accept: 'application/json',
-    },
-  });
-  const detail = await safeReadText(resp, '', {
-    onError: 'debug',
-    log,
-    label: 'spotify profile response read failed',
-    context: { status: resp.status },
-  });
-  if (!resp.ok) {
-    throw new Error(`Spotify profile request failed (${resp.status}): ${detail.slice(0, 200)}`);
+const PROFILE_RETRY_DELAYS_MS = [0, 600, 1500];
+
+function isTransientSpotifyStatus(status: number): boolean {
+  return status === 502 || status === 503 || status === 504;
+}
+
+/**
+ * Spotify's own profile call. A 502 here arrives after the login already
+ * succeeded, and it is often gone a moment later, so it is tried again
+ * before the sign-in is given up.
+ */
+export async function loadSpotifyProfile(
+  accessToken: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<SpotifyProfile> {
+  let lastStatus = 0;
+  let lastDetail = '';
+  for (let attempt = 0; attempt < PROFILE_RETRY_DELAYS_MS.length; attempt += 1) {
+    const delay = PROFILE_RETRY_DELAYS_MS[attempt] ?? 0;
+    if (delay > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+    const resp = await fetchImpl('https://api.spotify.com/v1/me', {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: 'application/json',
+        'User-Agent': 'audioserver/1.0.0',
+      },
+      signal: AbortSignal.timeout(AUTH_HTTP_TIMEOUT_MS),
+    });
+    const detail = await safeReadText(resp, '', {
+      onError: 'debug',
+      log,
+      label: 'spotify profile response read failed',
+      context: { status: resp.status, attempt },
+    });
+    if (resp.ok) {
+      try {
+        return JSON.parse(detail) as SpotifyProfile;
+      } catch {
+        throw new Error('Spotify profile response was not JSON');
+      }
+    }
+    lastStatus = resp.status;
+    lastDetail = detail;
+    if (!isTransientSpotifyStatus(resp.status)) {
+      break;
+    }
+    log.warn('spotify profile request failed, retrying', { status: resp.status, attempt });
   }
-  try {
-    return JSON.parse(detail) as SpotifyProfile;
-  } catch {
-    throw new Error('Spotify profile response was not JSON');
-  }
+  throw new Error(`Spotify profile request failed (${lastStatus}): ${lastDetail.slice(0, 200)}`);
 }
 
 async function persistAccount(configPort: ConfigPort, account: SpotifyAccountConfig): Promise<void> {

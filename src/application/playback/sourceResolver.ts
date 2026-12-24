@@ -77,7 +77,7 @@ function normalizeLibraryPath(input: string): string | null {
   }
 
   const candidate = path.resolve(musicRoot, ...safeSegments);
-  if (!candidate.startsWith(musicRoot)) {
+  if (!isInside(musicRoot, candidate)) {
     return null;
   }
   return candidate;
@@ -98,10 +98,15 @@ function normalizeAlertsPath(input: string): string | null {
   }
 
   const candidate = path.resolve(alertsRoot, ...safeSegments);
-  if (!candidate.startsWith(alertsRoot)) {
+  if (!isInside(alertsRoot, candidate)) {
     return null;
   }
   return candidate;
+}
+
+/** With the separator: `/data/music-backup` starts with `/data/music` too, and is not inside it. */
+function isInside(root: string, candidate: string): boolean {
+  return candidate.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
 }
 
 function safeDecode(value: string): string {

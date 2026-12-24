@@ -219,6 +219,14 @@ function readStreamFormat(config: ZoneTransportConfig): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+/** The configured output delay; a form field arrives as a string. Undefined when none is set. */
+function readLatencyMs(config: ZoneTransportConfig): number | undefined {
+  const raw = (config as Record<string, unknown>).latencyMs;
+  const parsed =
+    typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
 function createSqueezeliteOutput(
   config: ZoneTransportConfig,
   zone: ZoneConfig,
@@ -234,7 +242,11 @@ function createSqueezeliteOutput(
     return null;
   }
 
-  const cfg: SqueezeliteOutputConfig = { playerId: playerId || undefined, playerName: playerName || undefined };
+  const cfg: SqueezeliteOutputConfig = {
+    playerId: playerId || undefined,
+    playerName: playerName || undefined,
+    latencyMs: readLatencyMs(config),
+  };
   log.info('Squeezelite output registered', { zoneId: zone.id, playerId: cfg.playerId, playerName: cfg.playerName });
   return new SqueezeliteOutput(zone.id, zone.name, cfg, ports);
 }
@@ -292,7 +304,7 @@ function createAirplayOutput(
       host,
       name,
       password,
-      port: Number.isFinite(port) ? port : undefined,
+      port: Number.isFinite(port) && port > 0 ? port : undefined,
       debug: typeof debug === 'boolean' ? debug : undefined,
       et: typeof et === 'string' ? et : undefined,
       md: typeof md === 'string' ? md : undefined,
@@ -370,7 +382,7 @@ function createSnapcastOutput(
 
   // WebSocket server is shared via HTTP gateway; per-zone output just registers a stream.
   log.info('Snapcast output registered (ws via /snapcast)', { zoneId: zone.id, clientIds });
-  const snapConfig: SnapcastOutputConfig = { clientIds };
+  const snapConfig: SnapcastOutputConfig = { clientIds, latencyMs: readLatencyMs(config) };
   return new SnapcastOutput(zone.id, zone.name, snapConfig, ports);
 }
 
@@ -381,15 +393,9 @@ function createSendspinOutput(
 ): ZoneOutput | null {
   const rawClientId = (config as Record<string, unknown>).clientId;
   const rawEndpointUrl = (config as Record<string, unknown>).endpointUrl;
-  const rawLatency = (config as Record<string, unknown>).latencyMs;
   const clientId = typeof rawClientId === 'string' ? rawClientId.trim() : '';
   const endpointUrl = typeof rawEndpointUrl === 'string' ? rawEndpointUrl.trim() : '';
-  const parsedLatency =
-    typeof rawLatency === 'number'
-      ? rawLatency
-      : typeof rawLatency === 'string' && rawLatency.trim() !== ''
-        ? Number(rawLatency)
-        : undefined;
+  const parsedLatency = readLatencyMs(config);
   if (!clientId) {
     log.warn('Sendspin output skipped; missing clientId', { zoneId: zone.id });
     return null;

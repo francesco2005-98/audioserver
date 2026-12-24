@@ -8,6 +8,7 @@ import type {
   ContentItemMetadata,
 } from '@/ports/ContentTypes';
 import type { PlaybackSourceResolveArgs, StreamResolution } from '@/ports/types/StreamResolution';
+import { setBounded } from '@/adapters/content/utils/setBounded';
 import { decodeAudiopath, detectServiceFromAudiopath } from '@/domain/zones/audiopath';
 import type { QueueItem } from '@/ports/types/queueTypes';
 
@@ -18,6 +19,9 @@ import type { QueueItem } from '@/ports/types/queueTypes';
  * so all zones share one cache entry instead of each paying for its own resolve.
  */
 const ZONE_INDEPENDENT_PROVIDERS = new Set(['youtube', 'ytmusic']);
+
+/** Resolved streams kept; each is good for a minute, so only the recent ones matter. */
+const RESOLVE_CACHE_MAX = 200;
 
 export class ContentAdapter implements ContentPort {
   private readonly resolveCache = new Map<string, { expiresAt: number; result: StreamResolution }>();
@@ -119,10 +123,12 @@ export class ContentAdapter implements ContentPort {
     const promise = this.resolvePlaybackSourceInternal(args)
       .then((result) => {
         if (result.playbackSource || result.outputOnly) {
-          this.resolveCache.set(cacheKey, {
-            expiresAt: Date.now() + this.resolveCacheTtlMs,
-            result,
-          });
+          setBounded(
+            this.resolveCache,
+            cacheKey,
+            { expiresAt: Date.now() + this.resolveCacheTtlMs, result },
+            RESOLVE_CACHE_MAX,
+          );
         }
         return result;
       })

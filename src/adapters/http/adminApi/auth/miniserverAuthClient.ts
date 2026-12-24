@@ -19,9 +19,21 @@ import type { AudioServerConfig } from '@/domain/config/types';
 
 type Salts = { oneTimeSalt: string; salt: string; hashAlg: HashAlgorithm };
 
+/**
+ * Whether the Miniserver reports from another address than the one an admin accepted.
+ *
+ * Any device on the LAN can send a project, and that sets the address. Asking the new one about
+ * logins would let it vouch for anybody and hand it the passwords typed here.
+ */
+export function miniserverAddressUnconfirmed(cfg: AudioServerConfig): boolean {
+  const confirmed = cfg.system?.miniserver?.loginHost?.trim();
+  return Boolean(confirmed) && confirmed !== (cfg.system?.miniserver?.ip?.trim() ?? '');
+}
+
+/** Where logins are checked, or an empty string when nothing may be asked. */
 export function readMiniserverBaseUrlFromConfig(cfg: AudioServerConfig): string {
   const host = cfg.system?.miniserver?.ip?.trim() ?? '';
-  if (!host) {
+  if (!host || miniserverAddressUnconfirmed(cfg)) {
     return '';
   }
   const port = cfg.system?.miniserver?.port;
@@ -428,14 +440,19 @@ export class MiniserverAuthClient {
     const timeout = setTimeout(() => controller.abort(), 8000);
     timeout.unref?.();
     let res: Response;
+    let text: string;
     try {
       res = await fetch(url, { method: 'GET', signal: controller.signal });
+      // Within the timeout too: headers alone do not mean the body ever arrives.
+      text = await res.text().catch((error) => {
+        if (controller.signal.aborted) throw error;
+        return '';
+      });
     } catch {
       throw new MiniserverAuthError('miniserver-unreachable', 'miniserver request failed');
     } finally {
       clearTimeout(timeout);
     }
-    const text = await res.text().catch(() => '');
     if (res.status === 401 || res.status === 403) {
       throw new MiniserverAuthError('invalid-credentials', 'invalid miniserver credentials');
     }

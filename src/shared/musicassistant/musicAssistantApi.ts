@@ -7,6 +7,9 @@ type Artist = Record<string, any>;
 type Playlist = Record<string, any>;
 type Radio = Record<string, any>;
 
+/** MA answers an announcement once the clip has been heard out, however long it is. */
+const ANNOUNCEMENT_TIMEOUT_MS = 10 * 60_000;
+
 interface LibraryResult {
   items: any[];
   total: number;
@@ -134,28 +137,35 @@ export class MusicAssistantApi {
     return [];
   }
 
-  public async getLibraryPlaylists(limit = 50, offset = 0): Promise<LibraryResult> {
-    const items = await this.safeRpc<any[]>('music/playlists/library_items', { limit, offset }, []);
-    const total = await this.safeRpc<number | null>('music/playlists/count', undefined, null);
-    return { items, total: typeof total === 'number' ? total : items.length };
+  /** One page of a library section, or null when it could not be read. */
+  private async libraryPage(
+    section: 'playlists' | 'albums' | 'artists' | 'radios',
+    limit: number,
+    offset: number,
+  ): Promise<LibraryResult | null> {
+    const items = await this.safeRpc<any[] | null>(`music/${section}/library_items`, { limit, offset }, null);
+    if (!Array.isArray(items)) return null;
+    const total = await this.safeRpc<number | null>(`music/${section}/count`, undefined, null);
+    if (typeof total === 'number') return { items, total };
+    // Without a count a full page has to leave room for the next one.
+    const seen = offset + items.length;
+    return { items, total: items.length >= limit ? seen + 1 : seen };
   }
 
-  public async getLibraryAlbums(limit = 50, offset = 0): Promise<LibraryResult> {
-    const items = await this.safeRpc<any[]>('music/albums/library_items', { limit, offset }, []);
-    const total = await this.safeRpc<number | null>('music/albums/count', undefined, null);
-    return { items, total: typeof total === 'number' ? total : items.length };
+  public async getLibraryPlaylists(limit = 50, offset = 0): Promise<LibraryResult | null> {
+    return this.libraryPage('playlists', limit, offset);
   }
 
-  public async getLibraryArtists(limit = 50, offset = 0): Promise<LibraryResult> {
-    const items = await this.safeRpc<any[]>('music/artists/library_items', { limit, offset }, []);
-    const total = await this.safeRpc<number | null>('music/artists/count', undefined, null);
-    return { items, total: typeof total === 'number' ? total : items.length };
+  public async getLibraryAlbums(limit = 50, offset = 0): Promise<LibraryResult | null> {
+    return this.libraryPage('albums', limit, offset);
   }
 
-  public async getLibraryRadios(limit = 200, offset = 0): Promise<LibraryResult> {
-    const items = await this.safeRpc<any[]>('music/radios/library_items', { limit, offset }, []);
-    const total = await this.safeRpc<number | null>('music/radios/count', undefined, null);
-    return { items, total: typeof total === 'number' ? total : items.length };
+  public async getLibraryArtists(limit = 50, offset = 0): Promise<LibraryResult | null> {
+    return this.libraryPage('artists', limit, offset);
+  }
+
+  public async getLibraryRadios(limit = 200, offset = 0): Promise<LibraryResult | null> {
+    return this.libraryPage('radios', limit, offset);
   }
 
   public async getRecommendations(): Promise<any[]> {
@@ -170,13 +180,13 @@ export class MusicAssistantApi {
     }, null);
   }
 
-  public async getPlaylistTracks(itemId: string, provider = 'library'): Promise<any[]> {
-    const raw = await this.safeRpc<any[]>('music/playlists/playlist_tracks', {
+  public async getPlaylistTracks(itemId: string, provider = 'library'): Promise<any[] | null> {
+    const raw = await this.safeRpc<any[] | null>('music/playlists/playlist_tracks', {
       item_id: itemId,
       provider_instance_id_or_domain: provider,
       in_library_only: false,
-    }, []);
-    return Array.isArray(raw) ? raw : [];
+    }, null);
+    return Array.isArray(raw) ? raw : null;
   }
 
   public async getAlbum(itemId: string, provider = 'library'): Promise<any | null> {
@@ -186,14 +196,15 @@ export class MusicAssistantApi {
     }, null);
   }
 
-  public async getAlbumTracks(itemId: string, provider = 'library', offset = 0, limit = 50): Promise<any[]> {
-    return this.safeRpc('music/albums/album_tracks', {
+  public async getAlbumTracks(itemId: string, provider = 'library', offset = 0, limit = 50): Promise<any[] | null> {
+    const raw = await this.safeRpc<any[] | null>('music/albums/album_tracks', {
       item_id: itemId,
       provider_instance_id_or_domain: provider,
       offset,
       limit,
       in_library_only: false,
-    }, []);
+    }, null);
+    return Array.isArray(raw) ? raw : null;
   }
 
   public async getArtist(itemId: string, provider = 'library'): Promise<any | null> {
@@ -203,14 +214,15 @@ export class MusicAssistantApi {
     }, null);
   }
 
-  public async getArtistTracks(itemId: string, provider = 'library', offset = 0, limit = 50): Promise<any[]> {
-    return this.safeRpc('music/artists/artist_tracks', {
+  public async getArtistTracks(itemId: string, provider = 'library', offset = 0, limit = 50): Promise<any[] | null> {
+    const raw = await this.safeRpc<any[] | null>('music/artists/artist_tracks', {
       item_id: itemId,
       provider_instance_id_or_domain: provider,
       offset,
       limit,
       in_library_only: false,
-    }, []);
+    }, null);
+    return Array.isArray(raw) ? raw : null;
   }
 
   public async getTrack(itemId: string, provider = 'library'): Promise<any | null> {
@@ -346,7 +358,7 @@ export class MusicAssistantApi {
       payload.volume_level = Math.max(0, Math.min(100, Math.round(volumeLevel)));
     }
     await this.ensureConnected();
-    await this.client.rpc('players/cmd/play_announcement', payload);
+    await this.client.rpc('players/cmd/play_announcement', payload, ANNOUNCEMENT_TIMEOUT_MS);
   }
 
   public async playerCommand(

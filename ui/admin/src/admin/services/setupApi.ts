@@ -52,6 +52,15 @@ export async function updateAudioServerMacId(macId: string): Promise<void> {
   });
 }
 
+export async function updateTimezone(timezone: string): Promise<void> {
+  await requestOk(`${API_BASE}/config/system`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ audioserver: { timezone } }),
+    errorMessage: 'Failed to update the time zone',
+  });
+}
+
 export async function updateAudioServerIp(ip: string): Promise<void> {
   await requestOk(`${API_BASE}/config/system`, {
     method: 'POST',
@@ -73,6 +82,78 @@ export async function setLoxoneConnection(enabled: boolean): Promise<void> {
   });
 }
 
+
+export type LoxonePairingStatus = {
+  now: number;
+  enabled: boolean;
+  paired: boolean;
+  running: boolean;
+  serial: string | null;
+  ip: string | null;
+  storedCrc32: string | null;
+  startError: string | null;
+  listeners: Array<{ name: string; port: number; ok: boolean; error: string | null; at: number }>;
+  udp: { ok: boolean; error: string | null; lastProbeAt: number | null; lastProbeFrom: string | null };
+  lastConnection: { at: number; port: string; remote: string | null } | null;
+  lastGetConfig: { at: number; crc32: string | null } | null;
+  lastSetConfig: {
+    at: number;
+    serial: string | null;
+    serials: string[];
+    matched: boolean;
+    adopted: boolean;
+  } | null;
+  lastSetConfigError: { at: number; reason: string } | null;
+  steps: Array<{ at: number; port: string; remote: string | null; command: string }>;
+  unhandled?: Array<{ at: number; command: string; count: number }>;
+  capture?: {
+    until: number | null;
+    entries: Array<{ at: number; source: string; remote: string | null; detail: string }>;
+  };
+  miniserver: { ip: string | null; serial: string | null };
+};
+
+export async function setLoxoneCapture(running: boolean): Promise<LoxonePairingStatus> {
+  return requestJson<LoxonePairingStatus>(`${API_BASE}/setup/loxone/capture`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(running ? { seconds: 120 } : { stop: true }),
+    errorMessage: 'Failed to change the Loxone recording',
+  });
+}
+
+export async function fetchLoxonePairing(): Promise<LoxonePairingStatus> {
+  return requestJson<LoxonePairingStatus>(`${API_BASE}/setup/loxone/pairing`, {
+    includeBodyInError: false,
+    errorMessage: 'Failed to read the Loxone pairing state',
+  });
+}
+
+export async function addAudioserverExtension(): Promise<void> {
+  await requestOk(`${API_BASE}/config/extensions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+    errorMessage: 'Failed to add the extension',
+  });
+}
+
+export async function removeAudioserverExtension(mac: string): Promise<void> {
+  await requestOk(`${API_BASE}/config/extensions/${encodeURIComponent(mac)}`, {
+    method: 'DELETE',
+    errorMessage: 'Failed to remove the extension',
+  });
+}
+
+/** Accepts the Miniserver at this address for logins with Loxone users. */
+export async function confirmMiniserverLoginHost(host: string): Promise<void> {
+  await requestOk(`${API_BASE}/config/system`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ miniserver: { confirmLoginHost: host } }),
+    errorMessage: 'Failed to confirm the Miniserver address',
+  });
+}
 
 export async function updateManagedPlayers(managedPlayers: boolean): Promise<void> {
   await requestOk(`${API_BASE}/config/system`, {
@@ -157,21 +238,3 @@ export async function updateServer(release?: string): Promise<ServerUpdateRespon
   });
 }
 
-type ComponentUpdateResponse = {
-  ok: boolean;
-  name: string;
-  requestedVersion: string | null;
-  installed: string | null;
-  declared: string | null;
-  updatedAt?: string;
-  error?: string;
-};
-
-export async function updateComponentPackage(name: string, version?: string): Promise<ComponentUpdateResponse> {
-  return requestJson(`${API_BASE}/components/update`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name, version }),
-    errorMessage: 'Failed to update component',
-  });
-}

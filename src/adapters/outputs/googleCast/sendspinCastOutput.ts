@@ -1,7 +1,12 @@
 import { createLogger } from '@/shared/logging/logger';
 import { bestEffort } from '@/shared/bestEffort';
 import type { PlaybackSession } from '@/ports/types/playback';
-import type { OutputConfigDefinition, ZoneOutput } from '@/ports/OutputsTypes';
+import type {
+  OutputConfigDefinition,
+  OutputSyncStatus,
+  PreferredOutput,
+  ZoneOutput,
+} from '@/ports/OutputsTypes';
 import { buildBaseUrl } from '@/shared/streamUrl';
 import {
   SendspinOutput,
@@ -49,6 +54,9 @@ export class SendspinCastOutput implements ZoneOutput {
   private readonly base: SendspinOutput;
   private latestMetadata: SendspinMetadataPayload | null = null;
 
+  private disposed = false;
+  /** Bumped by every play, pause, resume, stop and dispose. */
+  private transportEpoch = 0;
   private castDevice: CastDevice | null = null;
   private namespaceController: JsonNamespaceController | null = null;
   private connected = false;
@@ -78,6 +86,7 @@ export class SendspinCastOutput implements ZoneOutput {
       {
         onMetadata: (payload) => this.handleMetadataUpdate(payload),
         ignoreVolumeUpdates: true,
+        ensureClientReady: () => this.ensureClientReady(),
       },
       this.ports,
     );
@@ -87,21 +96,49 @@ export class SendspinCastOutput implements ZoneOutput {
     return this.base.isReady();
   }
 
+  /** The wrapped sendspin output takes part in sendspin groups; without this it is fed twice. */
+  public supportsNativeGrouping(): boolean {
+    return this.base.supportsNativeGrouping();
+  }
+
+  public getPreferredOutput(): PreferredOutput {
+    return this.base.getPreferredOutput();
+  }
+
+  public getLatencyMs(): number {
+    return this.base.getLatencyMs();
+  }
+
+  public getSyncStatus(): OutputSyncStatus {
+    return this.base.getSyncStatus();
+  }
+
+  public getProtocolCapabilities(): Record<string, unknown> | null {
+    return this.base.getProtocolCapabilities();
+  }
+
   public async play(session: PlaybackSession): Promise<void> {
+    const epoch = (this.transportEpoch += 1);
     await this.ensureClientReady();
+    // Launching the receiver takes seconds; a pause or stop in that time has the last word.
+    if (epoch !== this.transportEpoch) return;
     await this.base.play(session);
   }
 
   public async pause(session: PlaybackSession | null): Promise<void> {
+    this.transportEpoch += 1;
     await this.base.pause(session);
   }
 
   public async resume(session: PlaybackSession | null): Promise<void> {
+    const epoch = (this.transportEpoch += 1);
     await this.ensureClientReady();
+    if (epoch !== this.transportEpoch) return;
     await this.base.resume(session);
   }
 
   public async stop(session: PlaybackSession | null): Promise<void> {
+    this.transportEpoch += 1;
     await this.base.stop(session);
   }
 
@@ -110,6 +147,8 @@ export class SendspinCastOutput implements ZoneOutput {
   }
 
   public async dispose(): Promise<void> {
+    this.disposed = true;
+    this.transportEpoch += 1;
     await this.base.dispose();
     this.disconnect();
   }
@@ -135,7 +174,7 @@ export class SendspinCastOutput implements ZoneOutput {
 
   public async ensureClientReady(): Promise<void> {
     const now = Date.now();
-    if (this.sendspinEnsuring) return;
+    if (this.disposed || this.sendspinEnsuring) return;
     if (now - this.sendspinLastEnsureMs < 5000) return;
     this.sendspinEnsuring = true;
     this.sendspinLastEnsureMs = now;
@@ -164,10 +203,17 @@ export class SendspinCastOutput implements ZoneOutput {
     const { connect } = await loadGoogleCastModule();
     const device = this.buildDeviceDescriptor();
     const castDevice = await connect(device);
+    if (this.disposed) {
+      // Nobody is left to close it; swallow what a closing socket still has to say.
+      castDevice.on('error', () => undefined);
+      await castDevice.disconnect();
+      return;
+    }
     this.castDevice = castDevice;
     this.connected = true;
     this.log.info('Sendspin Cast connected', { host: this.config.host });
     castDevice.on('disconnected', (err?: Error) => {
+      if (this.castDevice !== castDevice) return;
       this.log.warn('Sendspin Cast disconnected', {
         host: this.config.host,
         message: err?.message,
@@ -175,6 +221,7 @@ export class SendspinCastOutput implements ZoneOutput {
       this.disconnect();
     });
     castDevice.on('error', (err: Error) => {
+      if (this.castDevice !== castDevice) return;
       this.log.warn('Sendspin Cast error', { host: this.config.host, message: err.message });
       this.disconnect();
     });

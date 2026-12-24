@@ -49,7 +49,7 @@ export class QueueStepDispatcher {
   constructor(private readonly deps: QueueStepDispatcherDeps) {}
 
   public stepQueue(zoneId: number, delta: number): void {
-    void this.enqueueQueueStep(zoneId, delta);
+    this.enqueueQueueStep(zoneId, delta);
   }
 
   public async handleEndOfTrack(ctx: ZoneContext): Promise<void> {
@@ -87,6 +87,11 @@ export class QueueStepDispatcher {
     });
     try {
       await this.deps.advanceTrack(ctx);
+    } catch (error) {
+      this.deps.log.warn('queue advance failed', {
+        zoneId: ctx.id,
+        message: error instanceof Error ? error.message : String(error),
+      });
     } finally {
       const latest = this.endOfTrackAdvanceState.get(ctx.id);
       if (latest) {
@@ -98,7 +103,7 @@ export class QueueStepDispatcher {
     }
   }
 
-  private async enqueueQueueStep(zoneId: number, delta: number): Promise<void> {
+  private enqueueQueueStep(zoneId: number, delta: number): void {
     const state = this.queueStepState.get(zoneId) ?? { pending: 0, running: false };
     state.pending += delta;
     this.queueStepState.set(zoneId, state);
@@ -106,15 +111,24 @@ export class QueueStepDispatcher {
       return;
     }
     if (!state.timer && Math.abs(state.pending) === 1) {
-      void this.runQueuedSteps(zoneId);
+      this.startQueuedSteps(zoneId);
       return;
     }
     if (state.timer) {
       clearTimeout(state.timer);
     }
     state.timer = setTimeout(() => {
-      void this.runQueuedSteps(zoneId);
+      this.startQueuedSteps(zoneId);
     }, this.queueStepCoalesceMs);
+  }
+
+  private startQueuedSteps(zoneId: number): void {
+    this.runQueuedSteps(zoneId).catch((error) => {
+      this.deps.log.warn('queue step failed', {
+        zoneId,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    });
   }
 
   private async runQueuedSteps(zoneId: number): Promise<void> {
@@ -158,7 +172,7 @@ export class QueueStepDispatcher {
         this.queueStepState.set(zoneId, state);
         if (!state.timer) {
           state.timer = setTimeout(() => {
-            void this.runQueuedSteps(zoneId);
+            this.startQueuedSteps(zoneId);
           }, this.queueStepCoalesceMs);
         }
       }

@@ -8,10 +8,12 @@ import type { InputsPort } from '@/ports/InputsPort';
 import type { ContentPort } from '@/ports/ContentPort';
 import type { ConfigPort } from '@/ports/ConfigPort';
 import type { ZoneState } from '@/domain/zones/zoneState';
+import type { QueueItem } from '@/ports/types/queueTypes';
 import type { RecentsManager } from '@/application/zones/recents/recentsManager';
 import type { ZoneRepository } from '@/application/zones/ZoneRepository';
 import type { ZoneAudioHelpers } from '@/application/zones/internal/zoneAudioHelpers';
 import { resolvePlaybackSource } from '@/application/playback/sourceResolver';
+import { resolveNextQueueIndex } from '@/application/zones/playback/queueOps';
 import { buildQueueItemPlaybackPatch } from '@/application/zones/playback/patchBuilder';
 
 interface CrossfadeEntry {
@@ -22,7 +24,18 @@ interface CrossfadeEntry {
   nextQueueIndex: number;
   triggered: boolean;
   triggeredAt: number;
+  /** The old track ended while the blend was still pending, and its end was suppressed for it. */
+  endSuppressed?: boolean;
   /** True when the fade-in source is a Spotify stream (started at trigger time via inputsPort). */
+}
+
+interface VisibleTrack {
+  queueItemId: string | undefined;
+  queueCursorUnplayed: ZoneContext['metadata']['queueCursorUnplayed'];
+  time: number;
+  duration: number;
+  metadata: PlaybackMetadata | undefined;
+  patch: Partial<ZoneState>;
 }
 
 export interface CrossfadeControllerDeps {
@@ -76,6 +89,7 @@ export class CrossfadeController {
     const entry = this.state.get(zoneId);
     if (entry?.triggered && entry.triggeredAt > 0) {
       const elapsed = Date.now() - entry.triggeredAt;
+      entry.endSuppressed = elapsed < suppressMs;
       this.state.delete(zoneId);
       return elapsed < suppressMs;
     }
@@ -133,13 +147,23 @@ export class CrossfadeController {
     }
 
     if (accurateRemaining <= crossfadeSec && state?.resolvedSource && !state.triggered) {
-      void this.trigger(ctx, crossfadeSec);
+      this.fire(ctx, crossfadeSec);
     }
+  }
+
+  private fire(ctx: ZoneContext, crossfadeSec: number): void {
+    this.trigger(ctx, crossfadeSec).catch((error) => {
+      this.state.delete(ctx.id);
+      this.deps.log.warn('crossfade failed', {
+        zoneId: ctx.id,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    });
   }
 
   private async preResolve(ctx: ZoneContext, crossfadeSec: number): Promise<void> {
     const zoneId = ctx.id;
-    const nextIndex = ctx.queueController.nextIndex();
+    const nextIndex = resolveNextQueueIndex(ctx);
     if (nextIndex < 0) return;
     const nextItem = ctx.queue.items[nextIndex];
     if (!nextItem) return;
@@ -210,7 +234,7 @@ export class CrossfadeController {
         const accurateDuration = session?.metadata?.duration ?? ctx.player.getState().duration ?? 0;
         const remaining = accurateDuration - accurateElapsed;
         if (remaining > 0 && remaining <= crossfadeSec) {
-          void this.trigger(ctx, crossfadeSec);
+          this.fire(ctx, crossfadeSec);
         }
       }
     } catch {
@@ -222,6 +246,12 @@ export class CrossfadeController {
     const zoneId = ctx.id;
     const state = this.state.get(zoneId);
     if (!state?.resolvedSource || state.triggered) return;
+    if (ctx.queue.items[state.nextQueueIndex]?.audiopath !== state.nextAudiopath) {
+      // The queue was edited after the next track was resolved. Blending would sound the old track
+      // while the queue points at another row; start over with what the queue holds now.
+      this.state.delete(zoneId);
+      return;
+    }
     state.triggered = true;
     state.triggeredAt = Date.now();
 
@@ -259,6 +289,9 @@ export class CrossfadeController {
       return;
     }
 
+    const nextItem = ctx.queue.items[state.nextQueueIndex];
+    const before = this.captureVisibleTrack(ctx);
+
     // Kick off the blend WITHOUT awaiting yet. The synchronous prologue inside
     // inlineCrossfadePlayback updates session.metadata/duration/crossfadedAt and
     // returns a promise that resolves when the actual PCM blend completes
@@ -278,11 +311,11 @@ export class CrossfadeController {
     const earlySession = this.deps.audioManager.getSession(zoneId);
     if (earlySession) {
       ctx.queueController.setCurrentIndex(state.nextQueueIndex);
+      delete ctx.metadata.queueCursorUnplayed;
       // Player state: title, duration, time=0 — same call we used to make AFTER
       // the blend, just moved earlier. The HTTP stream URL does not change so
       // squeezelite is unaffected.
       ctx.player.updateStateForCrossfade(earlySession);
-      const nextItem = ctx.queue.items[state.nextQueueIndex];
       if (nextItem) {
         const patch = buildQueueItemPlaybackPatch(
           ctx,
@@ -301,15 +334,22 @@ export class CrossfadeController {
               ? Math.max(0, Math.round(nextItem.duration))
               : undefined,
         });
-        void this.deps.recentsManager.record(zoneId, nextItem);
       }
     }
 
-    const crossfadeSession = await blendPromise;
+    const crossfadeSession = await blendPromise.catch((error) => {
+      this.deps.log.warn('crossfade blend failed', {
+        zoneId,
+        message: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    });
     if (!crossfadeSession) {
-      state.triggered = false;
-      this.state.delete(zoneId);
+      await this.recoverFromFailedBlend(ctx, state, nextItem, before, earlySession);
       return;
+    }
+    if (earlySession && nextItem) {
+      void this.deps.recentsManager.record(zoneId, nextItem);
     }
 
     // Clear crossfade state once the blend has actually completed. handleEndOfTrack
@@ -327,6 +367,102 @@ export class CrossfadeController {
     this.deps.log.info('crossfade triggered', {
       zoneId,
       crossfadeSec,
+      next: state.nextAudiopath,
+    });
+  }
+
+  /** What the zone shows and counts for the playing track, to go back to if the blend fails. */
+  private captureVisibleTrack(ctx: ZoneContext): VisibleTrack {
+    const { state } = ctx;
+    const player = ctx.player.getState();
+    return {
+      queueItemId: ctx.queueController.current()?.unique_id,
+      queueCursorUnplayed: ctx.metadata.queueCursorUnplayed,
+      time: player.time,
+      duration: player.duration,
+      metadata: player.metadata,
+      patch: {
+        title: state.title,
+        artist: state.artist,
+        album: state.album,
+        coverurl: state.coverurl,
+        animatedCoverUrl: state.animatedCoverUrl,
+        audiopath: state.audiopath,
+        station: state.station,
+        qindex: state.qindex,
+        qid: state.qid,
+        type: state.type,
+        duration: state.duration,
+        audiotype: state.audiotype,
+        sourceName: state.sourceName,
+      },
+    };
+  }
+
+  /**
+   * The next track could not be blended in, so the old one is still what the room hears.
+   *
+   * The queue and the display went ahead to the next track when the fade began; put them back, and
+   * the old track ends like any other and starts the next one the ordinary way. If it ended while
+   * the blend was still being tried, that moment has passed, and the next track is started here.
+   */
+  private async recoverFromFailedBlend(
+    ctx: ZoneContext,
+    state: CrossfadeEntry,
+    nextItem: QueueItem | undefined,
+    before: VisibleTrack,
+    session: PlaybackSession | null,
+  ): Promise<void> {
+    const zoneId = ctx.id;
+    const pending = this.state.get(zoneId) === state;
+    const stillOnNext =
+      Boolean(session && nextItem) &&
+      ctx.queueController.current()?.unique_id === nextItem?.unique_id;
+    if (
+      (!pending && !(state.endSuppressed && !this.state.has(zoneId))) ||
+      !stillOnNext ||
+      ctx.alert ||
+      this.deps.zoneRepo.get(zoneId) !== ctx ||
+      ctx.state.mode === 'stop'
+    ) {
+      // Stopped, or somebody started something else meanwhile: the zone is theirs.
+      if (pending) this.state.delete(zoneId);
+      return;
+    }
+    if (state.endSuppressed) {
+      await this.deps.startQueuePlayback(
+        ctx,
+        state.nextAudiopath,
+        state.resolvedMetadata ?? undefined,
+      );
+      return;
+    }
+    // Kept as triggered, so this track is not faded a second time, but no longer as a blend that
+    // answers for the end of the old track.
+    state.triggeredAt = 0;
+    if (this.deps.audioManager.getSession(zoneId) !== session) {
+      return;
+    }
+    const index = ctx.queue.items.findIndex((item) => item.unique_id === before.queueItemId);
+    if (index >= 0) {
+      ctx.queueController.setCurrentIndex(index);
+    }
+    if (before.queueCursorUnplayed) {
+      ctx.metadata.queueCursorUnplayed = before.queueCursorUnplayed;
+    }
+    // The clock was set to 0 when the fade began and has counted since, pauses left out.
+    const time = before.time + ctx.player.getState().time;
+    if (before.metadata) {
+      ctx.player.updateMetadata(before.metadata);
+    }
+    this.deps.applyPatch(zoneId, {
+      ...before.patch,
+      ...(index >= 0 ? { qindex: index } : {}),
+      time: Math.round(time),
+    });
+    ctx.player.updateTiming(time, before.duration);
+    this.deps.log.info('crossfade failed; the old track plays to its end', {
+      zoneId,
       next: state.nextAudiopath,
     });
   }
@@ -415,7 +551,20 @@ export class CrossfadeController {
     this.state.delete(zoneId);
 
     if (!nativeSession) {
-      // Hints were already consumed by play(); nothing more to do.
+      // The old track was stopped above, so nothing sounds now while the clock would count out the
+      // length of a track that never started. End it here, and the queue moves on past it.
+      const player = ctx.player.getState();
+      if (
+        nextItem &&
+        ctx.queueController.current()?.unique_id === nextItem.unique_id &&
+        !ctx.alert &&
+        this.deps.zoneRepo.get(zoneId) === ctx &&
+        player.mode === 'playing'
+      ) {
+        const end = Math.max(1, player.duration);
+        ctx.player.setEndGuardMs(0);
+        ctx.player.updateTiming(end, end);
+      }
       return;
     }
 

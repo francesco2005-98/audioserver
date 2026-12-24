@@ -1,5 +1,5 @@
 import { normalizeSpotifyAudiopath } from '@/application/zones/helpers/queueHelpers';
-import type { QueueAuthority } from '@/application/zones/internal/zoneTypes';
+import type { QueueAuthority, ZoneContext } from '@/application/zones/internal/zoneTypes';
 import type { QueueItem } from '@/ports/types/queueTypes';
 
 export function findQueueIndexByUri(items: QueueItem[], uri: string | undefined): number {
@@ -10,6 +10,24 @@ export function findQueueIndexByUri(items: QueueItem[], uri: string | undefined)
   return items.findIndex(
     (item) => normalizeSpotifyAudiopath(item.audiopath) === normalizedUri,
   );
+}
+
+/**
+ * Whether the item under the queue cursor is the one *after* the track that is sounding.
+ *
+ * Removing the playing row leaves the track on air but takes its row away, so the cursor ends up on
+ * its follower. That follower has not been played yet, and stepping past it would skip it.
+ */
+export function isCursorOnUnplayedFollower(ctx: ZoneContext): boolean {
+  const follower = ctx.metadata.queueCursorUnplayed;
+  return typeof follower === 'string' && ctx.queueController.current()?.unique_id === follower;
+}
+
+/** The index playback moves to when the current track ends, or -1 when there is none. */
+export function resolveNextQueueIndex(ctx: ZoneContext): number {
+  return isCursorOnUnplayedFollower(ctx)
+    ? ctx.queueController.currentIndex()
+    : ctx.queueController.nextIndex();
 }
 
 /**

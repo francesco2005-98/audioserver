@@ -1,3 +1,4 @@
+import { watchForStop } from '@/application/playback/startOrder';
 import type { PlaybackMetadata, PlaybackSession } from '@/ports/types/playback';
 import type { ZoneAudioHelpers } from '@/application/zones/internal/zoneAudioHelpers';
 import type { QueueAuthority, ZoneContext } from '@/application/zones/internal/zoneTypes';
@@ -5,6 +6,10 @@ import type { ZoneState } from '@/domain/zones/zoneState';
 import type { QueueItem } from '@/ports/types/queueTypes';
 import type { ZoneOutput } from '@/ports/OutputsTypes';
 import { buildQueueItemPlaybackPatch } from '@/application/zones/playback/patchBuilder';
+import {
+  isCursorOnUnplayedFollower,
+  resolveNextQueueIndex,
+} from '@/application/zones/playback/queueOps';
 
 type QueueTransitionCoordinator = {
   getZone: (zoneId: number) => ZoneContext | undefined;
@@ -41,10 +46,19 @@ export async function stepQueueAsync(args: {
     return;
   }
 
-  const nextIndex = ctx.queueController.step(delta);
+  let nextIndex =
+    delta > 0 && isCursorOnUnplayedFollower(ctx)
+      ? ctx.queueController.currentIndex()
+      : ctx.queueController.step(delta);
+  if (nextIndex < 0 && delta > 0 && (ctx.queue.repeat === 1 || ctx.queue.repeat === 2)) {
+    // Repeat-all wraps at the end of the last track by itself, so `next` has to wrap there too.
+    ctx.queueController.setCurrentIndex(0);
+    nextIndex = 0;
+  }
   if (nextIndex < 0) {
     return;
   }
+  delete ctx.metadata.queueCursorUnplayed;
 
   const item = ctx.queueController.current();
   if (!item) {
@@ -104,7 +118,8 @@ export async function handleEndOfTrack(args: {
     return;
   }
 
-  let nextIndex = ctx.queueController.nextIndex();
+  let nextIndex = resolveNextQueueIndex(ctx);
+  delete ctx.metadata.queueCursorUnplayed;
   if (nextIndex < 0) {
     stopAtEnd('queue_end');
     return;
@@ -114,6 +129,7 @@ export async function handleEndOfTrack(args: {
   // pulled from the storefront) instead of stopping the zone dead. `visited` bounds the walk so
   // repeat-one/repeat-all can't loop forever, and we dispatch a single stop only once exhausted.
   const visited = new Set<number>();
+  const stillWanted = watchForStop(ctx);
   let attemptedStart = false;
   while (nextIndex >= 0 && !visited.has(nextIndex)) {
     visited.add(nextIndex);
@@ -148,6 +164,14 @@ export async function handleEndOfTrack(args: {
         time: 0,
       });
       void coordinator.recentsRecord(ctx.id, next);
+      return;
+    }
+    if (!stillWanted()) {
+      // Stopped while this start was being resolved; do not walk on to the next track.
+      return;
+    }
+    if (ctx.queueController.current()?.unique_id !== next.unique_id) {
+      // Somebody picked something else while this start was failing; the queue is theirs now.
       return;
     }
     nextIndex = ctx.queueController.nextIndex();

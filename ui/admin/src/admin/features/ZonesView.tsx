@@ -2,8 +2,18 @@ import React from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation, Trans } from 'react-i18next';
 import './ZonesView.css';
+import { activeApiHost, serverOrigin } from '../config/apiConfig';
 import { fetchSoloistStatus } from '../services/contentApi';
-import { getConfig, updateGroupsConfig, updateManagedPlayers, setLoxoneConnection } from '../services/setupApi';
+import {
+  getConfig,
+  addAudioserverExtension,
+  confirmMiniserverLoginHost,
+  removeAudioserverExtension,
+  updateAudioServerMacId,
+  updateGroupsConfig,
+  updateManagedPlayers,
+  setLoxoneConnection,
+} from '../services/setupApi';
 import {
   createZone,
   deleteZone,
@@ -23,6 +33,7 @@ import Modal from '../components/Modal';
 import SearchInput from '../components/SearchInput';
 import Row from '../components/Row';
 import SelectMenu from '../components/SelectMenu';
+import LoxonePairingDiagnosis from './LoxonePairingDiagnosis';
 import ZoneBeoremoteSection from './ZoneBeoremoteSection';
 import ZoneBluetoothSection from './ZoneBluetoothSection';
 import ZoneDeviceSection from './ZoneDeviceSection';
@@ -98,6 +109,7 @@ type AudioServerExtension = {
 
 type AudioServerConfig = {
   macId?: string;
+  ip?: string;
   name?: string;
   paired?: boolean;
   loxoneEnabled?: boolean;
@@ -108,6 +120,7 @@ type AudioServerConfig = {
 interface ConfigResponse {
   config?: {
     system?: {
+      miniserver?: { ip?: string; loginHost?: string };
       audioserver?: AudioServerConfig;
     };
     content?: {
@@ -128,6 +141,11 @@ interface ConfigResponse {
   };
 }
 
+/** What went wrong, without the "Error:" that String() puts in front of it. */
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
 interface ZoneGroup {
   key: string;
   label: string;
@@ -135,12 +153,6 @@ interface ZoneGroup {
   zones: Zone[];
   totalZones?: number;
   filteredEmpty?: boolean;
-}
-
-interface ExtensionPlaceholder {
-  index: number;
-  serial: string;
-  label: string;
 }
 
 /** Crossed-out circle: no player layer at all. */
@@ -188,6 +200,7 @@ export default function ZonesView(): JSX.Element {
   const { t } = useTranslation();
   const [zoneGroups, setZoneGroups] = React.useState<ZoneGroup[]>([]);
   const [baseSerial, setBaseSerial] = React.useState<string>('');
+  const [serverName, setServerName] = React.useState('');
   // "standalone" = Loxone not connected. When Loxone is connected, players are
   // pushed by the Miniserver and the local managed-players controls don't apply.
   const [stateControllers, setStateControllers] =
@@ -200,12 +213,20 @@ export default function ZonesView(): JSX.Element {
   const [managedSaving, setManagedSaving] = React.useState(false);
   const [loxoneModalOpen, setLoxoneModalOpen] = React.useState(false);
   const [loxoneBusy, setLoxoneBusy] = React.useState(false);
+  const [serverIp, setServerIp] = React.useState('');
+  const [serialDraft, setSerialDraft] = React.useState('');
+  const [serialSaving, setSerialSaving] = React.useState(false);
   const [addZoneOpen, setAddZoneOpen] = React.useState(false);
   const [newZoneName, setNewZoneName] = React.useState('');
   const [addingZone, setAddingZone] = React.useState(false);
   const [loading, setLoading] = React.useState(true);
+  // Until the config has been read once, nothing here is known — not even who manages the zones.
+  const [loaded, setLoaded] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
-  const [extensionPlaceholders, setExtensionPlaceholders] = React.useState<ExtensionPlaceholder[]>([]);
+  const [storedExtensions, setStoredExtensions] = React.useState<AudioServerExtension[]>([]);
+  const [extensionSaving, setExtensionSaving] = React.useState(false);
+  // Set while the Miniserver reports from another address than the one logins are checked against.
+  const [changedMiniserver, setChangedMiniserver] = React.useState<{ from: string; to: string } | null>(null);
   const [saving, setSaving] = React.useState(false);
   const [activeZoneModal, setActiveZoneModal] = React.useState<{
     zoneId: number;
@@ -228,8 +249,10 @@ export default function ZonesView(): JSX.Element {
   // `quiet` re-reads without flipping the loading state, so background refreshes
   // (e.g. while waiting for a Miniserver push) don't flash the placeholder.
   const refreshZones = React.useCallback(async (signal?: AbortSignal, quiet = false): Promise<void> => {
-    if (!quiet) setLoading(true);
-    setError(null);
+    if (!quiet) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const [cfg, definitions, states, groupList, controllers] = await Promise.all([
         getConfig(),
@@ -241,6 +264,8 @@ export default function ZonesView(): JSX.Element {
         fetchStateControllers().catch(() => [] as StateControllerDefinition[]),
       ]);
       if (signal?.aborted) return;
+      setError(null);
+      setLoaded(true);
       if (controllers.length > 0) setStateControllers(controllers);
       const data = cfg as ConfigResponse;
       const rawZones = data.config?.zones ?? [];
@@ -258,6 +283,15 @@ export default function ZonesView(): JSX.Element {
       const hasAccounts = spotifyAccounts.length > 0;
       setHasSpotifyAccounts(hasAccounts);
       setBaseSerial(base);
+      setServerName(data.config?.system?.audioserver?.name?.trim() ?? '');
+      setStoredExtensions(data.config?.system?.audioserver?.extensions ?? []);
+      const miniserver = data.config?.system?.miniserver;
+      setChangedMiniserver(
+        loxoneConnected && miniserver?.ip && miniserver.loginHost && miniserver.loginHost !== miniserver.ip
+          ? { from: miniserver.loginHost, to: miniserver.ip }
+          : null,
+      );
+      setServerIp(data.config?.system?.audioserver?.ip?.trim() ?? '');
       setPowerGroups(Array.isArray(data.config?.groups?.powerGroups) ? data.config?.groups?.powerGroups : []);
       setTransportDefinitions(definitions);
       setZoneStateMap(states?.map ?? {});
@@ -274,7 +308,7 @@ export default function ZonesView(): JSX.Element {
       setZoneGroups(groupZones(sanitizedZones, buildSourceDirectory(data.config?.system?.audioserver), base));
     } catch (err) {
       if (signal?.aborted) return;
-      setError(String(err));
+      setError(errorMessage(err));
     } finally {
       if (!signal?.aborted) setLoading(false);
     }
@@ -331,7 +365,7 @@ export default function ZonesView(): JSX.Element {
       setNewZoneName('');
       await refreshZones();
     } catch (err) {
-      pushAlert({ tone: 'error', title: t('zones.add.errorTitle'), message: String(err) });
+      pushAlert({ tone: 'error', title: t('zones.add.errorTitle'), message: errorMessage(err) });
     } finally {
       setAddingZone(false);
     }
@@ -351,7 +385,7 @@ export default function ZonesView(): JSX.Element {
         closeZoneModal();
         await refreshZones();
       } catch (err) {
-        pushAlert({ tone: 'error', title: t('zones.delete.errorTitle'), message: String(err) });
+        pushAlert({ tone: 'error', title: t('zones.delete.errorTitle'), message: errorMessage(err) });
       }
     },
     [confirm, t, closeZoneModal, refreshZones, pushAlert],
@@ -442,14 +476,28 @@ export default function ZonesView(): JSX.Element {
   }, []);
 
   const displayGroups = React.useMemo(() => {
-    const placeholders: ZoneGroup[] = extensionPlaceholders.map((ph) => ({
-      key: `placeholder-${ph.index}`,
-      label: ph.label,
-      sourceSerial: ph.serial,
-      zones: [],
-    }));
-    return [...zoneGroups, ...placeholders];
-  }, [zoneGroups, extensionPlaceholders]);
+    const present = new Set(zoneGroups.map((group) => group.sourceSerial?.replace(/[^0-9A-Fa-f]/g, '').toUpperCase()));
+    // Extensions are only announced to a Miniserver, so without one there is nothing to wait for.
+    if (standalone) return zoneGroups;
+    // The server itself is listed even before it has zones. Otherwise a freshly paired one
+    // showed the empty page, and the button to add an extension was not on it.
+    const own: ZoneGroup[] =
+      baseSerial && !present.has(baseSerial)
+        ? [{ key: baseSerial.toLowerCase(), label: serverName || 'AudioServer', sourceSerial: baseSerial, zones: [] }]
+        : [];
+    const extras: ZoneGroup[] = storedExtensions.flatMap((extension, index) => {
+      const serial = extension.mac?.replace(/[^0-9A-Fa-f]/g, '').toUpperCase();
+      if (!serial || present.has(serial)) return [];
+      return [{
+        key: `extension-${serial}`,
+        label: extension.name?.trim() || `Stereo Extension ${index + 1}`,
+        sourceSerial: serial,
+        zones: [],
+      }];
+    });
+    const isOwn = (group: ZoneGroup): boolean => group.sourceSerial === baseSerial;
+    return [...own, ...zoneGroups.filter(isOwn), ...zoneGroups.filter((group) => !isOwn(group)), ...extras];
+  }, [zoneGroups, storedExtensions, standalone, baseSerial, serverName]);
 
   const filteredGroups = React.useMemo(() => {
     const groups: ZoneGroup[] = [];
@@ -467,6 +515,7 @@ export default function ZonesView(): JSX.Element {
         return;
       }
       if (group.zones.length === 0) {
+        if (query) return;
         groups.push({ ...group, zones, totalZones: 0, filteredEmpty: false });
         return;
       }
@@ -484,7 +533,7 @@ export default function ZonesView(): JSX.Element {
   const atZoneLimit = standalone && totalZones >= STANDALONE_MAX_ZONES;
   // The player layer is shown when Loxone pushes zones, or when the local opt-in
   // is on. Off = pure content/access server, so the rest stays hidden.
-  const showPlayers = !standalone || managedPlayers;
+  const showPlayers = loaded && (!standalone || managedPlayers);
   // One explicit choice: nobody manages players ('none'), you do ('manual'), or the
   // Miniserver does ('loxone'). Loxone wins when connected — it owns the zones then.
   const playerMode: 'none' | 'manual' | 'loxone' = !standalone
@@ -496,31 +545,11 @@ export default function ZonesView(): JSX.Element {
 
   const MAX_EXTENSION_COUNT = 10;
 
-  const extensionCount = React.useMemo(() => {
-    const configured = zoneGroups.reduce((count, group) => {
-      return extractExtensionIndex(group.label) ? count + 1 : count;
-    }, 0);
-    return configured + extensionPlaceholders.length;
-  }, [zoneGroups, extensionPlaceholders]);
+  const extensionCount = storedExtensions.length;
 
-  // Extensions are a Loxone-compatibility concept (4 zones per device); standalone has no extensions.
-  const canAddExtension = !standalone && Boolean(baseSerial) && extensionCount < MAX_EXTENSION_COUNT;
-
-  function extractExtensionIndex(label: string | undefined): number | null {
-    if (!label) return null;
-    const match = label.match(/extension\s*(\d+)/i);
-    if (!match) return null;
-    const parsed = Number(match[1]);
-    return Number.isFinite(parsed) ? parsed : null;
-  }
-
-  function computeExtensionSerial(base: string, index: number): string {
-    if (!base) return '';
-    const value = parseInt(base, 16);
-    if (!Number.isFinite(value)) return '';
-    const hex = (value + index).toString(16).toUpperCase();
-    return hex.padStart(base.length, '0');
-  }
+  // Extensions are a Loxone-compatibility concept; standalone has no extensions.
+  const showAddExtension = !standalone && Boolean(baseSerial);
+  const canAddExtension = showAddExtension && extensionCount < MAX_EXTENSION_COUNT;
 
   function formatSerial(serial?: string): string {
     if (!serial) return '';
@@ -529,9 +558,32 @@ export default function ZonesView(): JSX.Element {
   }
 
 
-  function handleAddExtension(): void {
+  function extensionErrorText(err: unknown): string {
+    const text = err instanceof Error ? err.message : String(err);
+    if (text.includes('extension-limit')) return t('zones.extensionLimitMessage', { max: MAX_EXTENSION_COUNT });
+    if (text.includes('extension-in-use')) return t('zones.extensionInUse');
+    if (text.includes('extension-not-found')) return t('zones.extensionNotFound');
+    if (text.includes('extension-serial')) return t('zones.extensionNoSerial');
+    return text;
+  }
+
+  async function handleConfirmMiniserver(): Promise<void> {
+    if (!changedMiniserver) return;
+    try {
+      await confirmMiniserverLoginHost(changedMiniserver.to);
+      await refreshZones(undefined, true);
+    } catch (err) {
+      pushAlert({
+        tone: 'error',
+        title: t('zones.miniserverChanged.failedTitle'),
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  async function handleAddExtension(): Promise<void> {
+    if (extensionSaving) return;
     if (!canAddExtension) {
-      if (!baseSerial) return;
       pushAlert({
         tone: 'warn',
         title: t('zones.extensionLimitTitle'),
@@ -539,32 +591,36 @@ export default function ZonesView(): JSX.Element {
       });
       return;
     }
-    const indexes = new Set<number>();
-    zoneGroups.forEach((g) => {
-      const idx = extractExtensionIndex(g.label);
-      if (idx && idx > 0) indexes.add(idx);
-    });
-    extensionPlaceholders.forEach((ph) => {
-      if (ph.index && ph.index > 0) indexes.add(ph.index);
-    });
-    let highest = 0;
-    indexes.forEach((v) => {
-      if (v > highest) highest = v;
-    });
-    if (indexes.size >= MAX_EXTENSION_COUNT) {
+    setExtensionSaving(true);
+    try {
+      await addAudioserverExtension();
+      await refreshZones(undefined, true);
+    } catch (err) {
       pushAlert({
-        tone: 'warn',
-        title: t('zones.extensionLimitTitle'),
-        message: t('zones.extensionLimitMessage', { max: MAX_EXTENSION_COUNT }),
+        tone: 'error',
+        title: t('zones.extensionFailedTitle'),
+        message: extensionErrorText(err),
       });
-      return;
+    } finally {
+      setExtensionSaving(false);
     }
-    const next = highest + 1;
-    const serial = computeExtensionSerial(baseSerial, next);
-    setExtensionPlaceholders((prev) => [
-      ...prev,
-      { index: next, serial, label: t('zones.extensionDefaultName', { index: next }) },
-    ]);
+  }
+
+  async function handleRemoveExtension(serial: string): Promise<void> {
+    if (extensionSaving) return;
+    setExtensionSaving(true);
+    try {
+      await removeAudioserverExtension(serial);
+      await refreshZones(undefined, true);
+    } catch (err) {
+      pushAlert({
+        tone: 'error',
+        title: t('zones.extensionRemoveFailedTitle'),
+        message: extensionErrorText(err),
+      });
+    } finally {
+      setExtensionSaving(false);
+    }
   }
 
   const definitionMap = React.useMemo(() => {
@@ -613,6 +669,39 @@ export default function ZonesView(): JSX.Element {
       });
     } finally {
       setLoxoneBusy(false);
+    }
+  }
+
+  React.useEffect(() => {
+    if (loxoneModalOpen) setSerialDraft(formatSerial(baseSerial) || baseSerial);
+  }, [loxoneModalOpen, baseSerial]);
+
+  const serialNormalized = serialDraft.replace(/[^0-9a-fA-F]/g, '').toUpperCase();
+  const serialValid = serialNormalized.length === 12;
+  const serialChanged = serialValid && serialNormalized !== baseSerial;
+
+  // The Miniserver only sends its project to the serial stored in Loxone Config.
+  // A Miniserver already connected sees the new serial on its next connection.
+  async function saveSerial(): Promise<void> {
+    if (!serialChanged || serialSaving) return;
+    setSerialSaving(true);
+    try {
+      await updateAudioServerMacId(serialNormalized);
+      if (!standalone) {
+        await setLoxoneConnection(false);
+        await setLoxoneConnection(true);
+      }
+      await refreshZones();
+    } catch (err) {
+      pushAlert({
+        tone: 'error',
+        title: t('zones.loxone.serialFailedTitle'),
+        message: err instanceof Error ? err.message : String(err),
+      });
+      // The connection may already be down by now; show what is, not what was.
+      await refreshZones(undefined, true);
+    } finally {
+      setSerialSaving(false);
     }
   }
 
@@ -675,7 +764,26 @@ export default function ZonesView(): JSX.Element {
     void handleInputChange(zone.id, next);
   }
 
+  /**
+   * Undo an optimistic change the server refused. Otherwise the switch keeps showing a setting
+   * that was never stored, and the next change sends it along.
+   */
+  function restoreZone(before: Zone | undefined): void {
+    if (!before) return;
+    setZoneGroups((prev) =>
+      prev.map((group) => ({
+        ...group,
+        zones: group.zones.map((z) => (z.id === before.id ? before : z)),
+      })),
+    );
+  }
+
+  function findZone(zoneId: number): Zone | undefined {
+    return zoneGroups.flatMap((group) => group.zones).find((z) => z.id === zoneId);
+  }
+
   async function handleInputChange(zoneId: number, inputs: ZoneInputConfig): Promise<void> {
+    const before = findZone(zoneId);
     setSaving(true);
     try {
       setZoneGroups((prev) =>
@@ -686,10 +794,11 @@ export default function ZonesView(): JSX.Element {
       );
       await updateZones([{ id: zoneId, inputs }]);
     } catch (err) {
+      restoreZone(before);
       pushAlert({
         tone: 'error',
         title: t('zones.feedback.updateFailedTitle'),
-        message: t('zones.feedback.inputsFailedDefault', { error: String(err) }),
+        message: t('zones.feedback.inputsFailedDefault', { error: errorMessage(err) }),
       });
     } finally {
       setSaving(false);
@@ -728,10 +837,11 @@ export default function ZonesView(): JSX.Element {
       );
       await updateZones([{ id: zone.id, state: nextState }]);
     } catch (err) {
+      restoreZone(zone);
       pushAlert({
         tone: 'error',
         title: t('zones.feedback.updateFailedTitle'),
-        message: t('zones.feedback.stateFailedDefault', { error: String(err) }),
+        message: t('zones.feedback.stateFailedDefault', { error: errorMessage(err) }),
       });
     } finally {
       setSaving(false);
@@ -764,10 +874,11 @@ export default function ZonesView(): JSX.Element {
       );
       await updateZones([{ id: zoneId, transports, state: nextState }]);
     } catch (err) {
+      restoreZone(zone);
       pushAlert({
         tone: 'error',
         title: t('zones.feedback.updateFailedTitle'),
-        message: t('zones.feedback.outputsFailedDefault', { error: String(err) }),
+        message: t('zones.feedback.outputsFailedDefault', { error: errorMessage(err) }),
       });
     } finally {
       setSaving(false);
@@ -825,19 +936,21 @@ export default function ZonesView(): JSX.Element {
   async function handlePowerManagerChange(zoneId: number, powerManager: ZonePowerManagerConfig | null): Promise<boolean> {
     setSaving(true);
     try {
+      // Not ahead of the answer: the panel's draft follows this value, and a refused save must
+      // leave what was typed on screen.
+      await updateZones([{ id: zoneId, powerManager }]);
       setZoneGroups((prev) =>
         prev.map((group) => ({
           ...group,
           zones: group.zones.map((z) => (z.id === zoneId ? { ...z, powerManager } : z)),
         })),
       );
-      await updateZones([{ id: zoneId, powerManager }]);
       return true;
     } catch (err) {
       pushAlert({
         tone: 'error',
         title: t('zones.feedback.updateFailedTitle'),
-        message: t('zones.feedback.powerFailedDefault', { error: String(err) }),
+        message: t('zones.feedback.powerFailedDefault', { error: errorMessage(err) }),
       });
       return false;
     } finally {
@@ -846,6 +959,7 @@ export default function ZonesView(): JSX.Element {
   }
 
   async function handlePlaybackChange(zoneId: number, playback: ZonePlaybackConfig | null): Promise<boolean> {
+    const before = findZone(zoneId);
     setSaving(true);
     try {
       setZoneGroups((prev) =>
@@ -857,10 +971,11 @@ export default function ZonesView(): JSX.Element {
       await updateZones([{ id: zoneId, playback }]);
       return true;
     } catch (err) {
+      restoreZone(before);
       pushAlert({
         tone: 'error',
         title: t('zones.feedback.updateFailedTitle'),
-        message: t('zones.feedback.powerFailedDefault', { error: String(err) }),
+        message: errorMessage(err),
       });
       return false;
     } finally {
@@ -871,19 +986,21 @@ export default function ZonesView(): JSX.Element {
   async function handleEqualizerChange(zoneId: number, equalizer: ZoneEqualizerConfig | null): Promise<boolean> {
     setSaving(true);
     try {
+      // Not ahead of the answer: the panel's draft follows this value, and a refused save must
+      // leave what was typed on screen.
+      await updateZones([{ id: zoneId, equalizer }]);
       setZoneGroups((prev) =>
         prev.map((group) => ({
           ...group,
           zones: group.zones.map((z) => (z.id === zoneId ? { ...z, equalizer } : z)),
         })),
       );
-      await updateZones([{ id: zoneId, equalizer }]);
       return true;
     } catch (err) {
       pushAlert({
         tone: 'error',
         title: t('zones.feedback.updateFailedTitle'),
-        message: t('zones.feedback.equalizerFailedDefault', { error: String(err) }),
+        message: t('zones.feedback.equalizerFailedDefault', { error: errorMessage(err) }),
       });
       return false;
     } finally {
@@ -902,7 +1019,7 @@ export default function ZonesView(): JSX.Element {
       pushAlert({
         tone: 'error',
         title: t('zones.feedback.updateFailedTitle'),
-        message: t('zones.feedback.powerGroupsFailedDefault', { error: String(err) }),
+        message: t('zones.feedback.powerGroupsFailedDefault', { error: errorMessage(err) }),
       });
       return false;
     } finally {
@@ -958,6 +1075,18 @@ export default function ZonesView(): JSX.Element {
       </header>
 
       {/* One explicit either/or: you manage the players, or the Miniserver does. */}
+      {!loaded ? (
+        <InlineState
+          kind={error && !loading ? 'error' : 'loading'}
+          title={error && !loading ? t('zones.loadFailed') : t('zones.loading')}
+          message={error && !loading ? error : undefined}
+          action={
+            error && !loading
+              ? { label: t('zones.retry'), onClick: () => void refreshZones(), variant: 'primary' }
+              : undefined
+          }
+        />
+      ) : (
       <section className="zones-setup">
         <h2 className="zones-setup__title">{t('zones.setup.title')}</h2>
         <p className="zones-setup__desc">{t('zones.setup.desc')}</p>
@@ -1035,11 +1164,21 @@ export default function ZonesView(): JSX.Element {
           </button>
         </div>
       </section>
+      )}
 
       {showPlayers ? (
         <>
 
       <SubPanel isLeaving={false}>
+      {changedMiniserver ? (
+        <div className="zones-empty" style={{ padding: 24, marginBottom: 16 }} role="alert">
+          <p className="zones-empty__title">{t('zones.miniserverChanged.title')}</p>
+          <p className="zones-empty__sub">{t('zones.miniserverChanged.message', changedMiniserver)}</p>
+          <button type="button" className="zones-add-btn" onClick={() => void handleConfirmMiniserver()}>
+            {t('zones.miniserverChanged.confirm')}
+          </button>
+        </div>
+      ) : null}
       {filteredGroups.length === 0 ? (
         <div className="zones-empty">
           <p className="zones-empty__title">{standalone ? t('zones.add.emptyTitle') : t('zones.emptyTitle')}</p>
@@ -1088,12 +1227,22 @@ export default function ZonesView(): JSX.Element {
                         <span>{formattedMac}</span>
                       </>
                     ) : null}
+                    {!isAudioServer && group.zones.length === 0 ? (
+                      <button
+                        type="button"
+                        className="zones-device__remove"
+                        onClick={() => void handleRemoveExtension(macId)}
+                        disabled={extensionSaving}
+                      >
+                        {t('zones.removeExtension')}
+                      </button>
+                    ) : null}
                   </div>
                 </header>
 
                 {group.zones.length === 0 ? (
                   <div style={{ padding: '4px 12px 12px', color: 'var(--text-dim)', fontSize: 'var(--fs-xs)' }}>
-                    {t('zones.noZonesForDevice')}
+                    {isAudioServer ? t('zones.noZonesForDevice') : t('zones.extensionWaiting', { serial: formattedMac || macId })}
                   </div>
                 ) : (
                   <div className="zones-device__zones">
@@ -1171,7 +1320,7 @@ export default function ZonesView(): JSX.Element {
                           <div className="zones-card__head">
                             <a
                               className={`zones-card__play${isPlaying ? ' is-playing' : ''}`}
-                              href="/player/"
+                              href={`${serverOrigin()}/player/`}
                               target="_blank"
                               rel="noreferrer"
                               title={t('zones.card.openPlayer')}
@@ -1324,12 +1473,12 @@ export default function ZonesView(): JSX.Element {
             );
           })}
 
-          {canAddExtension ? (
+          {showAddExtension ? (
             <button
               type="button"
               className="zones-add-extension"
-              onClick={handleAddExtension}
-              disabled={!canAddExtension || saving}
+              onClick={() => void handleAddExtension()}
+              disabled={saving || extensionSaving}
             >
               <span className="zones-add-extension__icon">+</span>
               {t('zones.addExtension')}
@@ -1462,17 +1611,45 @@ export default function ZonesView(): JSX.Element {
         </p>
 
         {standalone || !paired ? (
-          <dl className="zones-loxone-modal__facts">
-            <div>
-              <dt>{t('zones.loxone.serial')}</dt>
-              <dd>{baseSerial || '—'}</dd>
-            </div>
-            <div>
-              <dt>{t('zones.loxone.host')}</dt>
-              <dd>{typeof window !== 'undefined' ? window.location.host || '—' : '—'}</dd>
-            </div>
-          </dl>
+          <>
+            <dl className="zones-loxone-modal__facts">
+              <div>
+                <dt>{t('zones.loxone.serial')}</dt>
+                <dd>{formatSerial(baseSerial) || baseSerial || '—'}</dd>
+              </div>
+              <div>
+                <dt>{t('zones.loxone.host')}</dt>
+                <dd>{serverIp || activeApiHost() || '—'}</dd>
+              </div>
+            </dl>
+            <label className="zones-loxone-modal__serial">
+              <span>{t('zones.loxone.serialEdit')}</span>
+              <div className="zones-loxone-modal__serial-row">
+                <input
+                  className="zones-add-modal__input"
+                  value={serialDraft}
+                  spellCheck={false}
+                  autoComplete="off"
+                  maxLength={17}
+                  onChange={(e) => setSerialDraft(e.target.value)}
+                  disabled={serialSaving || loxoneBusy}
+                  aria-invalid={serialDraft.length > 0 && !serialValid}
+                />
+                <button
+                  type="button"
+                  className="zones-modal__btn"
+                  onClick={() => void saveSerial()}
+                  disabled={!serialChanged || serialSaving || loxoneBusy}
+                >
+                  {serialSaving ? t('zones.loxone.serialSaving') : t('zones.loxone.serialSave')}
+                </button>
+              </div>
+              <small>{t('zones.loxone.serialHint')}</small>
+            </label>
+          </>
         ) : null}
+
+        <LoxonePairingDiagnosis active={loxoneModalOpen && !standalone} />
 
         {!standalone && !paired ? (
           <ol className="zones-loxone-modal__steps">
@@ -1680,8 +1857,8 @@ function ZoneModal({
   // The power panel carries its own Save/Cancel row, but `.zones-modal` hides it
   // (the modal supplies the footer instead). Without this the footer's "Save" only
   // navigated back and the panel's edits were silently dropped — issue #319.
-  const powerSaveRef = React.useRef<(() => Promise<void>) | null>(null);
-  const registerPowerSave = React.useCallback((fn: (() => Promise<void>) | null) => {
+  const powerSaveRef = React.useRef<(() => Promise<boolean>) | null>(null);
+  const registerPowerSave = React.useCallback((fn: (() => Promise<boolean>) | null) => {
     powerSaveRef.current = fn;
   }, []);
 
@@ -1692,7 +1869,8 @@ function ZoneModal({
 
   const handleSubViewSave = async (): Promise<void> => {
     if (settingsView === 'power' && powerSaveRef.current) {
-      await powerSaveRef.current();
+      // Stay on the panel when it was refused, or going back would throw the edits away.
+      if (!(await powerSaveRef.current())) return;
     }
     handleBackToMain();
   };
@@ -1992,9 +2170,7 @@ function ZoneModal({
               config={zone.powerManager}
               powerGroups={powerGroups}
               saving={saving}
-              onChange={async (powerManager) => {
-                await onPowerManagerChange(powerManager);
-              }}
+              onChange={onPowerManagerChange}
               onSavePowerGroups={onPowerGroupsSave}
               registerSave={registerPowerSave}
               onCancel={onClose}
@@ -2072,7 +2248,7 @@ function groupZones(
 ): ZoneGroup[] {
   const groups = new Map<string, ZoneGroup>();
   zones.forEach((zone) => {
-    const sourceMac = zone.sourceMac?.toUpperCase() ?? fallbackSerial;
+    const sourceMac = zone.sourceMac?.replace(/[^0-9A-Fa-f]/g, '').toUpperCase() || fallbackSerial;
     const descriptor = (sourceMac && sources[sourceMac]) || null;
     const label = descriptor?.label || zone.source?.trim() || 'AudioServer';
     const serial = descriptor?.serial || sourceMac || zone.sourceSerial || label;
@@ -2105,7 +2281,7 @@ function buildSourceDirectory(audioServer?: AudioServerConfig): Record<string, S
   }
 
   audioServer.extensions?.forEach((extension, index) => {
-    const serial = extension.mac?.toUpperCase();
+    const serial = extension.mac?.replace(/[^0-9A-Fa-f]/g, '').toUpperCase();
     if (!serial) return;
     directory[serial] = {
       serial,
@@ -2193,10 +2369,11 @@ type ZonePowerManagerProps = {
   config: ZonePowerManagerConfig | null | undefined;
   powerGroups: PowerGroupConfig[];
   saving: boolean;
-  onChange: (config: ZonePowerManagerConfig | null) => void | Promise<void>;
+  /** Resolves to whether it was saved. */
+  onChange: (config: ZonePowerManagerConfig | null) => Promise<boolean>;
   onSavePowerGroups: (groups: PowerGroupConfig[]) => Promise<boolean>;
   /** Lets the enclosing modal footer trigger this panel's save (its own row is hidden). */
-  registerSave?: (save: (() => Promise<void>) | null) => void;
+  registerSave?: (save: (() => Promise<boolean>) | null) => void;
   onCancel: () => void;
 };
 
@@ -2464,9 +2641,12 @@ function ZoneOutputEditor({
   }, [definitions]);
 
   React.useEffect(() => {
+    setSendspinSatellites(parseSatellites((primary as Record<string, unknown> | null)?.satellites));
+    // Picking another type clears the saved output until a device is chosen. Following that here
+    // would unpick the type again, and it had to be chosen twice.
+    if (!primary) return;
     setSelectedId(effectiveTransportId(primary));
     setFieldValues(extractTransportFields(primary));
-    setSendspinSatellites(parseSatellites((primary as Record<string, unknown> | null)?.satellites));
   }, [primary]);
 
   const selectedDefinition = selectedId ? definitionMap.get(selectedId) ?? null : null;
@@ -2604,6 +2784,8 @@ function ZoneOutputEditor({
           setMaError(t('zones.output.noMaBridge'));
         }
       } catch (err) {
+        // An empty list, not null: null means "not asked yet" and would ask again at once, forever.
+        setMaBridges([]);
         setMaError(err instanceof Error ? err.message : t('zones.output.maLoadFailed'));
       } finally {
         setLoadingMaBridges(false);
@@ -2766,6 +2948,15 @@ function ZoneOutputEditor({
     ) {
       return;
     }
+    // Every save rebuilds the output and interrupts what is playing, so passing through a field
+    // must not count as one.
+    const saved = extractTransportFields(primary);
+    const unchanged =
+      effectiveTransportId(primary) === selectedId &&
+      (definitionMap.get(selectedId)?.fields ?? []).every(
+        (field) => (fieldValues[field.id] ?? '').trim() === (saved[field.id] ?? '').trim(),
+      );
+    if (unchanged) return;
     if (selectedId === 'squeezelite') {
       persistSqueezelite(fieldValues);
       return;
@@ -2890,6 +3081,7 @@ function ZoneOutputEditor({
         : null;
     if (!base) return;
     const raw = (fieldValues.bufferMs ?? '').trim();
+    if (raw === (extractTransportFields(primary).bufferMs ?? '')) return;
     const next = { ...base } as Record<string, unknown>;
     if (raw === '') {
       delete next.bufferMs;
@@ -3205,9 +3397,21 @@ function ZoneOutputEditor({
       onChange(null);
       return;
     }
+    // The same main speaker keeps its own settings, its delay above all: adding a satellite used
+    // to write the output from scratch and put the room out of sync.
+    const saved = (primary ?? {}) as Record<string, unknown>;
+    const { satellites: _replaced, ...kept } =
+      leader.kind === 'client'
+        ? saved.id === 'sendspin' && saved.clientId === leader.clientId
+          ? saved
+          : {}
+        : saved.id === 'googleCast' && saved.useSendspin && saved.host === leader.host
+          ? saved
+          : ({} as Record<string, unknown>);
     if (leader.kind === 'client') {
       setFieldValues({ clientId: leader.clientId });
       onChange({
+        ...kept,
         id: 'sendspin',
         clientId: leader.clientId,
         ...(satellites ? { satellites } : {}),
@@ -3215,6 +3419,7 @@ function ZoneOutputEditor({
     } else {
       setFieldValues({ host: leader.host, ...(leader.name ? { name: leader.name } : {}) });
       onChange({
+        ...kept,
         id: 'googleCast',
         host: leader.host,
         useSendspin: true,
@@ -3542,7 +3747,8 @@ function ZoneOutputEditor({
         ...sonosDeviceItems.map((device) => ({
           device,
           host: device.host,
-          active: device.active ?? (activeSonosHost && device.host === activeSonosHost),
+          // `active` dates from the search; a speaker picked since then is not in it.
+          active: activeSonosHost ? device.host === activeSonosHost : device.active,
         })),
         ...(!activeSonosMatch && activeSonosHost
           ? [{ device: activeSonosMatch, host: activeSonosHost, active: true }]
@@ -4212,7 +4418,7 @@ function ZoneOutputEditor({
               <div className="zone-device-list zone-device-list--ma list-dividers">
                 {maPlayerItems.map((player) => {
                   const label = player.name || player.id;
-                  const providerLabel = formatMaProviderLabel(player.provider);
+                  const providerLabel = formatMaProviderLabel(player.provider, t('zones.output.maPlayerGroup'));
                   const idTail = player.id.length > 8 ? `…${player.id.slice(-6)}` : player.id;
                   if (!matchesDeviceQuery(label, player.provider, player.id)) {
                     return null;
@@ -4298,7 +4504,10 @@ function ZoneOutputEditor({
                   <button
                     type="button"
                     className="btn btn--secondary btn--compact"
-                    onClick={() => void handleSendspinDiscovery()}
+                    onClick={() => {
+                      void handleSendspinDiscovery();
+                      void handleGoogleCastDiscovery();
+                    }}
                     disabled={saving || discoveringSendspin}
                   >
                     {discoveringSendspin ? t('zones.output.refreshing') : t('zones.output.refresh')}
@@ -4629,7 +4838,10 @@ function ZoneOutputEditor({
                   <button
                     type="button"
                     className="btn btn--secondary btn--compact"
-                    onClick={() => void handleSnapcastDiscovery()}
+                    onClick={() => {
+                      void handleSnapcastDiscovery();
+                      void handleGoogleCastDiscovery();
+                    }}
                     disabled={saving || discoveringSnapcast}
                   >
                     {discoveringSnapcast ? t('zones.output.refreshing') : t('zones.output.refresh')}
@@ -4829,8 +5041,11 @@ function ZonePowerManagerSection({
     setDraft((prev) => setDraftValue(prev, path, value));
   };
 
-  const save = async (): Promise<void> => {
-    await onChange(normalizePowerManagerForSave(clonePowerManager(draft)));
+  const save = async (): Promise<boolean> => {
+    // A group still open in the editor exists only here. Saving the room alone would point it at
+    // a group the server has never heard of.
+    if (editingGroup && !(await onSavePowerGroups(groupDrafts))) return false;
+    return onChange(normalizePowerManagerForSave(clonePowerManager(draft)));
   };
 
   // Keep the registered callback pointing at the current draft, so the modal footer
@@ -4838,7 +5053,7 @@ function ZonePowerManagerSection({
   React.useEffect(() => {
     registerSave?.(save);
     return () => registerSave?.(null);
-  }, [registerSave, draft]);
+  }, [registerSave, draft, groupDrafts, editingGroupId]);
   const methodDescriptions: Record<'gpio' | 'url' | 'udp' | 'crelay', string> = {
     gpio: t('zones.power.descriptions.gpio'),
     url: t('zones.power.descriptions.url'),
@@ -5679,6 +5894,7 @@ function clonePowerGroups(groups: PowerGroupConfig[] | null | undefined): PowerG
 
 function cloneGroupPowerManager(config: ZonePowerManagerConfig | null | undefined): ZonePowerManagerConfig {
   return {
+    ...(config ?? {}),
     offDelayMs:
       typeof config?.offDelayMs === 'number' && Number.isFinite(config.offDelayMs)
         ? config.offDelayMs
@@ -5713,6 +5929,8 @@ function normalizeGroupPowerManagerForSave(
 ): ZonePowerManagerConfig | null {
   if (!config) return null;
   const normalized: ZonePowerManagerConfig = {
+    activeModes: config.activeModes,
+    offDelayEnabled: config.offDelayEnabled,
     offDelayMs: toOptionalNumber(config.offDelayMs),
     playbackPreDelayMs: toOptionalNumber(config.playbackPreDelayMs),
   };
@@ -5733,6 +5951,8 @@ function normalizeGroupPowerManagerForSave(
         offMethod: trimOrUndefined(config.url.offMethod),
         onBody: trimOrUndefined(config.url.onBody),
         offBody: trimOrUndefined(config.url.offBody),
+        insecure: config.url.insecure,
+        curlPath: trimOrUndefined(config.url.curlPath),
       };
   }
   if (config.udp?.enabled === true) {
@@ -5749,6 +5969,7 @@ function normalizeGroupPowerManagerForSave(
       enabled: true,
       serial: trimOrUndefined(config.crelay.serial),
       relay: trimOrUndefined(config.crelay.relay),
+      binaryPath: trimOrUndefined(config.crelay.binaryPath),
     };
   }
   if (!normalized.gpio && !normalized.url && !normalized.udp && !normalized.crelay) {
@@ -5797,6 +6018,8 @@ function clonePowerManager(config: ZonePowerManagerConfig | null | undefined): Z
         ? value
         : fallback;
   return {
+    // Carries what this screen has no control for: activeModes and offDelayEnabled.
+    ...(config ?? {}),
     powerGroupId: typeof config?.powerGroupId === 'string' ? config.powerGroupId : '',
     playbackPreDelayMs: withDefault(config?.playbackPreDelayMs, 0) as any,
     offDelayMs: withDefault(config?.offDelayMs, 300000) as any,
@@ -5858,6 +6081,8 @@ function normalizePowerManagerForSave(
   }
   const normalized: ZonePowerManagerConfig = {
     powerGroupId: trimOrUndefined(config.powerGroupId),
+    activeModes: config.activeModes,
+    offDelayEnabled: config.offDelayEnabled,
     playbackPreDelayMs: toOptionalNumber(config.playbackPreDelayMs),
     offDelayMs: toOptionalNumber(config.offDelayMs),
   };
@@ -6020,8 +6245,11 @@ function resolveControllerForTransport(
   currentController: string,
   outputIp: string | null,
 ): string {
+  const id = (readStringField((transport ?? {}) as Record<string, unknown>, 'id') ?? '').toLowerCase();
+  // The server ties the two together (enforceStateControllerForOutput); show what it will store.
+  if (id === 'musicassistant') return 'musicassistant';
+  if (currentController === 'musicassistant') return 'internal';
   if (!outputIp) return 'internal';
-  const id = (readStringField(transport as Record<string, unknown>, 'id') ?? '').toLowerCase();
   if (id === 'sonos') return 'sonos';
   if (currentController === 'sonos') return 'internal';
   return currentController;
@@ -6141,12 +6369,12 @@ const MA_PROVIDER_LABELS: Record<string, string> = {
   heos: 'HEOS',
   builtin_player: 'Built-in player',
   sendspin: 'Sendspin',
-  player_group: 'Player group',
 };
 
-function formatMaProviderLabel(provider?: string): string {
+function formatMaProviderLabel(provider: string | undefined, groupLabel: string): string {
   if (!provider) return '';
   const key = provider.toLowerCase();
+  if (key === 'player_group') return groupLabel;
   if (MA_PROVIDER_LABELS[key]) return MA_PROVIDER_LABELS[key];
   return provider
     .split(/[_\s]+/)
@@ -6234,6 +6462,9 @@ function extractTransportFields(config: ZoneTransportConfig | null): Record<stri
     if (key === 'id') return acc;
     if (typeof value === 'string') {
       acc[key] = value;
+    } else if (typeof value === 'number' || typeof value === 'boolean') {
+      // Left out, these read as empty fields — and an empty field is dropped by the next save.
+      acc[key] = String(value);
     }
     return acc;
   }, {});

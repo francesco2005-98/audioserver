@@ -63,11 +63,39 @@ function emitChange(event: GroupChangeEvent, leader: number, record?: GroupRecor
   }
 }
 
+/**
+ * Take `zones` out of every group but `leader`'s.
+ *
+ * A room plays in one group at a time. Left in the record of the group it came from, it went on
+ * being mirrored by both leaders, and ending the old group cut it out of the new one.
+ */
+function releaseFromOtherGroups(leader: number, zones: number[]): void {
+  const taken = new Set(zones);
+  for (const other of Array.from(groupsByLeader.values())) {
+    if (other.leader === leader || !other.members.some((zoneId) => taken.has(zoneId))) {
+      continue;
+    }
+    const remaining = other.members.filter((zoneId) => !taken.has(zoneId));
+    if (taken.has(other.leader) || remaining.length < 2) {
+      removeGroupByLeader(other.leader);
+      continue;
+    }
+    upsertGroup({
+      leader: other.leader,
+      members: remaining,
+      backend: other.backend,
+      externalId: other.externalId,
+      source: other.source,
+    });
+  }
+}
+
 export function upsertGroup(
   input: Omit<GroupRecord, 'updatedAt'>,
 ): { record: GroupRecord; changed: boolean } {
   const leader = Math.floor(input.leader);
   const members = normalizeMembers(leader, input.members);
+  releaseFromOtherGroups(leader, members);
 
   const previous = groupsByLeader.get(leader);
   if (previous) {
@@ -121,10 +149,14 @@ export function removeGroupByLeader(leader: number): boolean {
   if (!record) {
     return false;
   }
-  if (record.externalId) {
+  if (record.externalId && leaderByExternalId.get(record.externalId) === leader) {
     leaderByExternalId.delete(record.externalId);
   }
-  record.members.forEach((zoneId) => leaderByZone.delete(zoneId));
+  record.members.forEach((zoneId) => {
+    if (leaderByZone.get(zoneId) === leader) {
+      leaderByZone.delete(zoneId);
+    }
+  });
   groupsByLeader.delete(leader);
   emitChange('remove', leader, record);
   return true;

@@ -387,8 +387,21 @@ export class ZoneManager {
   ): Promise<void> {
     this.lastInputs = inputs ?? null;
     this.lastGroups = groups ?? null;
+    this.powerManager.clearForReconfigure(zoneConfigs);
+    // A player left running kept its position clock, and with it kept writing positions and
+    // end-of-track into the new context of the same zone; its engine session kept the zone
+    // looking busy to an external state controller.
+    for (const ctx of this.zoneRepo.list()) {
+      this.alertsCoordinator.discardAlert(ctx);
+      try {
+        ctx.player.stop('reconfigure');
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.log.warn('zone player stop failed', { zoneId: ctx.id, message });
+      }
+    }
+    // The stops above went through the power manager once more; the new contexts start over.
     this.powerManager.clearAll();
-    this.sharedPowerGroupManager.clearAll();
     this.disposeAllOutputs();
     this.clearZoneContexts();
     clearPlayers();
@@ -435,7 +448,7 @@ export class ZoneManager {
     // Tear down existing contexts for the affected zones.
     for (const cfg of zoneConfigs) {
       await this.stateControllers.stopForZone(cfg.id);
-      this.powerManager.clearZone(cfg.id);
+      this.powerManager.clearZoneForReconfigure(cfg.id, cfg);
       await this.disposeZone(cfg.id);
     }
 
@@ -498,6 +511,7 @@ export class ZoneManager {
     }
     this.zoneAudioPrefs.setPlaybackPreDelayMs(zoneId, null);
     this.powerManager.clearZone(zoneId);
+    this.alertsCoordinator.discardAlert(ctx);
     try {
       const session = ctx.player.stop('reconfigure');
       await this.stopOutputs(ctx.outputs, session);
@@ -611,6 +625,14 @@ export class ZoneManager {
     tgt.queue.repeat = src.queue.repeat;
     tgt.queue.authority = src.queue.authority;
     tgt.queueController.setItems(items, startIndex);
+    // The rows arrive in the order they have here, shuffled or not; without the marker the target
+    // would shuffle them again on the next queue read.
+    tgt.metadata.queueShuffled = src.metadata.queueShuffled;
+    delete tgt.metadata.queueUndoStack;
+    this.applyPatch(targetId, {
+      plshuffle: tgt.queue.shuffle ? 1 : 0,
+      plrepeat: tgt.queue.repeat,
+    });
 
     // Empty the source — silent, queue-less and with a clean now-playing state.
     src.player.stop('handoff');
@@ -632,6 +654,8 @@ export class ZoneManager {
       station: cur.station,
     };
     await this.playbackCoordinator.startQueuePlayback(tgt, cur.audiopath, metadata, { startAtSec });
+    this.notifier.notifyQueueUpdated(sourceId, 0);
+    this.notifier.notifyQueueUpdated(targetId, tgt.queue.items.length);
     this.log.info('handoff', { from: sourceId, to: targetId, items: items.length, startIndex, startAtSec });
     return true;
   }

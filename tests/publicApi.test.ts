@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { SceneStore } from '../src/application/scenes/sceneStore';
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -154,6 +158,7 @@ function harness(): Harness {
   const hub = new ApiEventHub();
   const handler = new ApiHandler({
     eventHub: hub,
+    scenes: new SceneStore(path.join(mkdtempSync(path.join(tmpdir(), 'scenes-')), 'scenes.json')),
     getAllZoneStates: () => [...states.values()],
     getZoneState: (zoneId) => states.get(zoneId) ?? null,
     handleCommand: (zoneId, command, payload) => commands.push({ zoneId, command, payload }),
@@ -2135,4 +2140,83 @@ test('an omitted limit means the default page, not one item', async () => {
     { start: h.browseAsks.at(-1)?.start, limit: h.browseAsks.at(-1)?.limit },
     { start: 40, limit: 50 },
   );
+});
+
+const dinner = {
+  name: 'Dinner',
+  what: 'So What — Miles Davis',
+  uri: 'library://track/9',
+  coverUrl: 'http://server/cover.jpg',
+  rooms: [
+    { id: 3, name: 'Kitchen', volume: 35 },
+    { id: 7, name: 'Living room', volume: 20 },
+  ],
+};
+
+test('a scene is stored once, announced, renamed and removed', async () => {
+  const h = harness();
+  const events: any[] = [];
+  h.hub.subscribe((event) => events.push(event));
+
+  const created = await call(h, 'POST', `${API_ROOT}/scenes`, { id: 'old-scene-1', ...dinner });
+  assert.equal(created.statusCode, 201);
+  assert.deepEqual(created.json(), { id: 'old-scene-1', ...dinner });
+  // A player handing over its own old scenes may be cut off and send them again.
+  const again = await call(h, 'POST', `${API_ROOT}/scenes`, { id: 'old-scene-1', ...dinner, name: 'X' });
+  assert.equal(again.statusCode, 200);
+  assert.equal(again.json().name, 'Dinner');
+
+  const renamed = await call(h, 'PATCH', `${API_ROOT}/scenes/old-scene-1`, { name: ' Supper ' });
+  assert.equal(renamed.json().name, 'Supper');
+  assert.deepEqual((await call(h, 'GET', `${API_ROOT}/scenes`)).json().scenes.map((s: any) => s.name), ['Supper']);
+
+  assert.equal((await call(h, 'DELETE', `${API_ROOT}/scenes/old-scene-1`)).statusCode, 204);
+  assert.equal((await call(h, 'DELETE', `${API_ROOT}/scenes/old-scene-1`)).statusCode, 404);
+  assert.deepEqual(events, [
+    { type: 'scenes.changed', count: 1 },
+    { type: 'scenes.changed', count: 1 },
+    { type: 'scenes.changed', count: 0 },
+  ]);
+});
+
+test('an unusable scene is refused, and artwork cannot leave its style rule', async () => {
+  const h = harness();
+  const cases: Array<[Record<string, unknown>, string]> = [
+    [{ ...dinner, name: ' ' }, 'invalid-name'],
+    [{ ...dinner, uri: '' }, 'invalid-uri'],
+    [{ ...dinner, rooms: [] }, 'invalid-rooms'],
+    [{ ...dinner, rooms: [{ id: 3, volume: 'loud' }] }, 'invalid-rooms'],
+    [{ ...dinner, rooms: [dinner.rooms[0], dinner.rooms[0]] }, 'invalid-rooms'],
+    [{ ...dinner, id: '../../config' }, 'invalid-id'],
+  ];
+  for (const [body, error] of cases) {
+    const res = await call(h, 'POST', `${API_ROOT}/scenes`, body);
+    assert.equal(res.statusCode, 400, error);
+    assert.equal(res.json().error, error);
+  }
+  for (const coverUrl of ['javascript:alert(1)', '/a") ; x:url("b', '//evil/x.png', 'http://h/a")b']) {
+    const stored = (await call(h, 'POST', `${API_ROOT}/scenes`, { ...dinner, coverUrl })).json();
+    assert.doesNotMatch(stored.coverUrl, /["\s()]|^javascript|^\/\//);
+  }
+});
+
+test('playing a scene sets the volumes before the music starts and skips a room that is gone', async () => {
+  const h = harness();
+  const { id } = (await call(h, 'POST', `${API_ROOT}/scenes`, dinner)).json();
+  assert.equal((await call(h, 'GET', `${API_ROOT}/scenes/${id}/play`)).statusCode, 405);
+  const res = await call(h, 'POST', `${API_ROOT}/scenes/${id}/play`);
+  assert.equal(res.statusCode, 200);
+  // Room 7 does not exist in this house.
+  assert.deepEqual(h.commands, [{ zoneId: 3, command: 'volume', payload: '35' }]);
+  assert.deepEqual(h.plays, [{ zoneId: 3, uri: 'library://track/9' }]);
+
+  assert.equal((await call(h, 'POST', `${API_ROOT}/scenes/unknown-id/play`)).json().error, 'scene-not-found');
+});
+
+test('a scene whose leading room is gone plays nowhere', async () => {
+  const h = harness();
+  const scene = { ...dinner, rooms: [{ id: 99, name: 'Gone', volume: 10 }] };
+  const { id } = (await call(h, 'POST', `${API_ROOT}/scenes`, scene)).json();
+  assert.equal((await call(h, 'POST', `${API_ROOT}/scenes/${id}/play`)).json().error, 'zone-not-found');
+  assert.deepEqual(h.plays, []);
 });

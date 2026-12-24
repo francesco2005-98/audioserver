@@ -28,7 +28,12 @@ export function useStreamPreview(): {
   const [loading, setLoading] = React.useState<string | null>(null);
   const [failed, setFailed] = React.useState<string | null>(null);
 
+  // Which attempt the element belongs to. Stopping or replacing a stream that is still opening
+  // rejects its `play()`, and that rejection must not be reported against the one that follows.
+  const attemptRef = React.useRef(0);
+
   const stop = React.useCallback(() => {
+    attemptRef.current += 1;
     const audio = audioRef.current;
     if (audio) {
       audio.pause();
@@ -50,23 +55,23 @@ export function useStreamPreview(): {
       stop();
       setFailed(null);
       setLoading(url);
+      const attempt = attemptRef.current;
       const audio = audioRef.current ?? new Audio();
       audioRef.current = audio;
       audio.src = radioPreviewSrc(url);
       audio.onplaying = () => {
+        if (attemptRef.current !== attempt) return;
         setLoading(null);
         setPlaying(url);
       };
-      audio.onerror = () => {
+      const fail = (): void => {
+        if (attemptRef.current !== attempt) return;
         setLoading(null);
         setPlaying(null);
         setFailed(url);
       };
-      void audio.play().catch(() => {
-        setLoading(null);
-        setPlaying(null);
-        setFailed(url);
-      });
+      audio.onerror = fail;
+      void audio.play().catch(fail);
     },
     [loading, playing, stop],
   );

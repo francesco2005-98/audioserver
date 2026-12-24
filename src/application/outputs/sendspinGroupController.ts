@@ -82,7 +82,12 @@ class SendspinGroupController {
         return;
       }
       if ((event === 'update' || event === 'new') && record) {
-        this.syncNewMembers(record);
+        this.syncNewMembers(record).catch((err) => {
+          this.log.warn('sendspin group sync failed', {
+            leaderZoneId: record.leader,
+            message: err instanceof Error ? err.message : String(err),
+          });
+        });
       }
     });
   }
@@ -230,7 +235,7 @@ class SendspinGroupController {
       if (!participant || !participant.isClientConnected()) {
         // Try to wake up latent participants (e.g. Google Cast) so they can join soon.
         try {
-          void participant?.ensureClientReady?.();
+          void Promise.resolve(participant?.ensureClientReady?.()).catch(() => undefined);
         } catch {
           /* ignore */
         }

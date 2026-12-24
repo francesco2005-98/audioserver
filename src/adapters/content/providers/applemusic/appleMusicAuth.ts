@@ -65,6 +65,18 @@ function isJwtUnexpired(token: string): boolean {
   return payload.exp > Math.floor(Date.now() / 1000);
 }
 
+/**
+ * An account's own developer token, unless it is known to have run out.
+ *
+ * It outranks every other source and cannot be renewed from here, so an expired one would
+ * otherwise block the shipped and the scraped token that still work.
+ */
+export function usableDeveloperToken(token: string | null | undefined): string | null {
+  const value = token?.trim();
+  if (!value) return null;
+  return decodeJwtPayload(value) && !isJwtUnexpired(value) ? null : value;
+}
+
 /** Browser-like base headers Apple's web endpoints expect; adds user-token headers when present. */
 export function buildBaseHeaders(userToken?: string): Record<string, string> {
   const headers: Record<string, string> = {

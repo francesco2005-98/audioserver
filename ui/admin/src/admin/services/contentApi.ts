@@ -260,6 +260,7 @@ export type SoloistPairing = {
   expiresAt?: number;
   username?: string;
   error?: string;
+  notice?: 'virtual_networks';
 };
 
 export type SoloistStatus = {
@@ -283,6 +284,8 @@ export type SoloistStatus = {
     error?: string;
   };
   accounts: SoloistAccountStatus[];
+  /** LAN addresses the Connect devices are announced on. */
+  connectAddresses?: string[];
 };
 
 export async function fetchSoloistStatus(): Promise<SoloistStatus> {

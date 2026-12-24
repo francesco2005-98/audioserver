@@ -75,7 +75,12 @@ export function Root() {
    * Resolved means "we know how this went, or we have waited long enough to stop pretending".
    * The stream is up, or the cap expired — see `INTRO_MAX_MS`.
    */
-  const resolved = (status === 'open' && minElapsed) || gaveUp;
+  const settled = useRef(false);
+  if ((status === 'open' && minElapsed) || gaveUp) {
+    // Latched: a stream that drops while the splash is fading must not cancel the fade halfway.
+    settled.current = true;
+  }
+  const resolved = settled.current;
 
   /*
    * Once the splash is gone, the sidebar's mark carries `view-transition-name: audioserver-mark` (see

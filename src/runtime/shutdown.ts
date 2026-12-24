@@ -7,7 +7,7 @@ export function registerShutdownHandlers(
 ): void {
   let shuttingDown = false;
 
-  const shutdown = async () => {
+  const shutdown = async (exitCode: number) => {
     if (shuttingDown) {
       return;
     }
@@ -22,11 +22,11 @@ export function registerShutdownHandlers(
     await runtime.stop();
 
     clearTimeout(forceExit);
-    process.exit(0);
+    process.exit(exitCode);
   };
 
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', () => void shutdown(0));
+  process.on('SIGTERM', () => void shutdown(0));
 
   // Without these handlers Node 22+ aborts the process on the first stray
   // rejection or async throw — which on this audio bridge means a single
@@ -44,6 +44,7 @@ export function registerShutdownHandlers(
       message: err instanceof Error ? err.message : String(err),
       stack: err instanceof Error ? err.stack : undefined,
     });
-    void shutdown();
+    // Non-zero, or a supervisor told to restart on failure takes this for a requested stop.
+    void shutdown(1);
   });
 }

@@ -27,6 +27,9 @@ import {
 /** Base path of the Subsonic REST surface. */
 const BASE = '/rest';
 
+/** A cover host that never answers must not hold the client's request open. */
+const COVER_FETCH_TIMEOUT_MS = 15_000;
+
 /** Max body we read from a POSTing client before giving up. */
 const MAX_BODY_BYTES = 64 * 1024;
 
@@ -430,25 +433,31 @@ export class SubsonicApi {
 
   private async buildDirectory(params: URLSearchParams): Promise<SubsonicNode> {
     const { ref, service } = this.requireContainer(params);
-    const { items } = await this.catalog.collectChildren(service, ref.folderId);
+    const items = await this.requireChildren(service, ref.folderId);
     const selfId = encodeContainerId(ref.kind, service.key, ref.folderId);
     const isServiceRoot = ref.folderId === service.rootFolderId;
 
     return {
       id: selfId,
       parent: isServiceRoot ? undefined : encodeContainerId('dir', service.key, service.rootFolderId),
-      name: isServiceRoot ? service.title : await this.folderTitle(service, ref.folderId),
+      name: isServiceRoot ? service.title : await this.catalog.containerTitle(service, ref.folderId),
       child: items.map((item) => this.catalog.child(item, service, selfId)),
     };
   }
 
   /**
-   * A directory's own display name. The content layer names a folder in its
-   * *listing* response, so ask for a single item and read the folder name off it.
+   * Everything inside one container. A provider that could not be reached is an error to
+   * the client: answered as an empty listing, apps drop what they had synced.
    */
-  private async folderTitle(service: BrowsableService, folderId: string): Promise<string> {
-    const folder = await this.catalog.page(service, folderId, 0, 1);
-    return folder?.name?.trim() || service.title;
+  private async requireChildren(
+    service: BrowsableService,
+    folderId: string,
+  ): Promise<ContentFolderItem[]> {
+    const { items, failed } = await this.catalog.collectChildren(service, folderId);
+    if (failed) {
+      throw new SubsonicError(SubsonicErrorCode.Generic, `${service.title} is not reachable`);
+    }
+    return items;
   }
 
   // ── ID3 browse model ──────────────────────────────────────────────────────
@@ -492,8 +501,8 @@ export class SubsonicApi {
 
   private async buildArtist(params: URLSearchParams): Promise<SubsonicNode> {
     const { ref, service } = this.requireContainer(params);
-    const { items } = await this.catalog.collectChildren(service, ref.folderId);
-    const name = await this.folderTitle(service, ref.folderId);
+    const items = await this.requireChildren(service, ref.folderId);
+    const name = await this.catalog.containerTitle(service, ref.folderId);
 
     // An artist folder normally lists albums, but some providers list tracks
     // directly. Present those as a single self-titled album so the client has
@@ -518,9 +527,9 @@ export class SubsonicApi {
 
   private async buildAlbum(params: URLSearchParams): Promise<SubsonicNode> {
     const { ref, service } = this.requireContainer(params);
-    const { items } = await this.catalog.collectChildren(service, ref.folderId);
+    const items = await this.requireChildren(service, ref.folderId);
     const selfId = encodeContainerId('album', service.key, ref.folderId);
-    const name = await this.folderTitle(service, ref.folderId);
+    const name = await this.catalog.containerTitle(service, ref.folderId);
     const songs = items
       .filter((item) => this.catalog.isTrack(item))
       .map((item) => this.catalog.song(item, selfId));
@@ -578,7 +587,7 @@ export class SubsonicApi {
   private async buildAlbumList(params: URLSearchParams): Promise<SubsonicNode[]> {
     const requested = this.catalog.serviceByMusicFolderId(params.get('musicFolderId'));
     const services = requested ? [requested] : this.catalog.services();
-    const size = clampInt(params.get('size'), 10, 500, 10);
+    const size = clampInt(params.get('size'), 1, 500, 10);
     const offset = clampInt(params.get('offset'), 0, Number.MAX_SAFE_INTEGER, 0);
 
     const albums: SubsonicNode[] = [];
@@ -589,16 +598,19 @@ export class SubsonicApi {
       }
       // Paged straight through when a single service was asked for; across
       // services the offset applies to the merged list, so collect then slice.
-      const folder = requested
-        ? await this.catalog.page(service, roots.albums, offset, size)
-        : await this.catalog.page(service, roots.albums, 0, offset + size);
-      for (const item of folder?.items ?? []) {
+      const items = requested
+        ? await this.catalog.collectRange(service, roots.albums, offset, size)
+        : await this.catalog.collectRange(service, roots.albums, 0, offset + size - albums.length);
+      for (const item of items) {
         if (!this.catalog.isTrack(item)) {
           albums.push(this.catalog.album(item, service));
         }
       }
       if (requested) {
         return albums;
+      }
+      if (albums.length >= offset + size) {
+        break;
       }
     }
     return albums.slice(offset, offset + size);
@@ -652,6 +664,9 @@ export class SubsonicApi {
     const artistCount = clampInt(params.get('artistCount'), 0, 200, 20);
     const albumCount = clampInt(params.get('albumCount'), 0, 200, 20);
     const songCount = clampInt(params.get('songCount'), 0, 500, 20);
+    const artistOffset = clampInt(params.get('artistOffset'), 0, Number.MAX_SAFE_INTEGER, 0);
+    const albumOffset = clampInt(params.get('albumOffset'), 0, Number.MAX_SAFE_INTEGER, 0);
+    const songOffset = clampInt(params.get('songOffset'), 0, Number.MAX_SAFE_INTEGER, 0);
 
     if (!query) {
       return {};
@@ -670,9 +685,9 @@ export class SubsonicApi {
       services.map(async (service) => ({
         service,
         result: await this.catalog.search(service, query, {
-          artist: artistCount,
-          album: albumCount,
-          song: songCount,
+          artist: artistOffset + artistCount,
+          album: albumOffset + albumCount,
+          song: songOffset + songCount,
         }),
       })),
     );
@@ -699,9 +714,9 @@ export class SubsonicApi {
     }
 
     return {
-      artist: artists.slice(0, artistCount),
-      album: albums.slice(0, albumCount),
-      song: songs.slice(0, songCount),
+      artist: artists.slice(artistOffset, artistOffset + artistCount),
+      album: albums.slice(albumOffset, albumOffset + albumCount),
+      song: songs.slice(songOffset, songOffset + songCount),
     };
   }
 
@@ -743,7 +758,7 @@ export class SubsonicApi {
 
   private async buildPlaylist(params: URLSearchParams): Promise<SubsonicNode> {
     const { ref, service } = this.requireContainer(params);
-    const { items } = await this.catalog.collectChildren(service, ref.folderId);
+    const items = await this.requireChildren(service, ref.folderId);
     const selfId = encodeContainerId('playlist', service.key, ref.folderId);
     const songs = items
       .filter((item) => this.catalog.isTrack(item))
@@ -754,7 +769,7 @@ export class SubsonicApi {
     );
     return {
       id: selfId,
-      name: await this.folderTitle(service, ref.folderId),
+      name: await this.catalog.containerTitle(service, ref.folderId),
       owner: params.get('u') ?? '',
       public: false,
       songCount: songs.length,
@@ -818,7 +833,7 @@ export class SubsonicApi {
     }
 
     try {
-      const upstream = await fetch(url);
+      const upstream = await fetch(url, { signal: AbortSignal.timeout(COVER_FETCH_TIMEOUT_MS) });
       if (!upstream.ok || !upstream.body) {
         sendSubsonicError(res, fmt, SubsonicErrorCode.NotFound, 'Cover art not available');
         return;

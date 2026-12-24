@@ -17,10 +17,12 @@ export type ExecutePlaybackPlanArgs = {
   log: ComponentLogger;
   zoneAudioPrefs: ZoneAudioPreferences;
   startAtSec?: number;
+  /** False once a stop or a newer start came in while the source was being resolved. */
+  isCurrent?: () => boolean;
 };
 
 export async function executePlaybackPlan(args: ExecutePlaybackPlanArgs): Promise<PlaybackSession | null> {
-  const { ctx, plan, content, inputs, log, zoneAudioPrefs, startAtSec } = args;
+  const { ctx, plan, content, inputs, log, zoneAudioPrefs, startAtSec, isCurrent = () => true } = args;
   applyPreferredPlaybackSettings(zoneAudioPrefs, ctx.id, plan.preferredSettings);
   const normalizedStartAt =
     typeof startAtSec === 'number' && Number.isFinite(startAtSec) && startAtSec > 0 ? startAtSec : undefined;
@@ -50,6 +52,9 @@ export async function executePlaybackPlan(args: ExecutePlaybackPlanArgs): Promis
         zoneConfig: ctx.config,
       },
     );
+    if (!isCurrent()) {
+      return null;
+    }
     if (result.playbackSource) {
       return ctx.player.playExternal(
         'musicassistant',
@@ -69,6 +74,9 @@ export async function executePlaybackPlan(args: ExecutePlaybackPlanArgs): Promis
       audiopath: plan.audiopath,
       requester: { kind: 'zone', zoneId: plan.zoneId },
     });
+    if (!isCurrent()) {
+      return null;
+    }
     if (result.playbackSource) {
       return ctx.player.playExternal(
         plan.playExternalLabel,
@@ -103,6 +111,9 @@ export async function executePlaybackPlan(args: ExecutePlaybackPlanArgs): Promis
       playbackKind: playbackSource?.kind,
       queueSize: ctx.queue.items.length,
     });
+    if (!isCurrent()) {
+      return null;
+    }
     if (!playbackSource) {
       log.warn('spotify input not ready; blocking playback to avoid skips', { zoneId: ctx.id });
       return null;
@@ -118,6 +129,9 @@ export async function executePlaybackPlan(args: ExecutePlaybackPlanArgs): Promis
     return ctx.player.playExternal('spotify', playbackSource, meta, startAt);
   }
 
+  if (!isCurrent()) {
+    return null;
+  }
   return ctx.player.playUri(plan.audiopath, plan.metadata, normalizedStartAt);
 }
 

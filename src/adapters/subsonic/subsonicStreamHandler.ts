@@ -7,6 +7,7 @@ import type { ContentPort } from '@/ports/ContentPort';
 import type { PlaybackSource } from '@/ports/EngineTypes';
 import { audioOutputSettings, mp3BitrateToBps } from '@/ports/types/audioFormat';
 import { allocateEphemeralSessionKey } from '@/ports/types/SessionKey';
+import { pipeWithContentLength } from '@/adapters/mediaserver/fixedLengthPipe';
 import { resolvePlaybackSource as resolveDirectSource } from '@/application/playback/sourceResolver';
 
 /**
@@ -79,6 +80,9 @@ export class SubsonicStreamHandler {
       size = stat.size;
     } catch {
       return false;
+    }
+    if (clientGone(res)) {
+      return true;
     }
 
     const range = parseRange(req.headers.range, size);
@@ -171,6 +175,12 @@ export class SubsonicStreamHandler {
       return;
     }
 
+    // The client may have hung up while the source and duration were being resolved. Its
+    // 'close' event is already spent then, so nothing below would ever stop the session.
+    if (clientGone(res)) {
+      return;
+    }
+
     // Ephemeral session key: a non-zone consumer lives in a disjoint key space
     // that never resolves against zone state. The session is self-owned and
     // never looked up by key.
@@ -236,12 +246,18 @@ export class SubsonicStreamHandler {
       }
     };
 
-    subscriber.pipe(res);
-    subscriber.on('end', () => {
-      if (!res.writableEnded) {
-        res.end();
-      }
-    });
+    if (contentLength) {
+      // The length is an estimate; the body has to match it exactly or the client waits for
+      // bytes that never come (short) or reads the overshoot as the next response.
+      pipeWithContentLength(res, subscriber, contentLength);
+    } else {
+      subscriber.pipe(res);
+      subscriber.on('end', () => {
+        if (!res.writableEnded) {
+          res.end();
+        }
+      });
+    }
     subscriber.on('error', dispose);
     req.on('close', dispose);
     req.on('aborted', dispose);
@@ -274,6 +290,8 @@ export class SubsonicStreamHandler {
     const headers: Record<string, string | number> = {
       'Content-Type': 'audio/mpeg',
       'Cache-Control': 'no-cache',
+      // A transcode that ends far short of the estimate can only be signalled by closing.
+      Connection: 'close',
       'Access-Control-Allow-Origin': '*',
       // The bytes are produced on the fly, so ranges cannot be honoured. Saying
       // so keeps a client from issuing a Range request it would misread.
@@ -293,6 +311,11 @@ export class SubsonicStreamHandler {
     }
     res.end('engine-unavailable');
   }
+}
+
+/** Whether the client disconnected before the response got going. */
+function clientGone(res: ServerResponse): boolean {
+  return res.destroyed || res.writableEnded;
 }
 
 type ParsedRange = { start: number; end: number };

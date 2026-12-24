@@ -1,4 +1,5 @@
 import { authHeaders, credentialsMode } from '../config/apiConfig';
+import { errorTextFromBody, serviceErrorText } from './errorText';
 
 type ErrorMessage = string | ((res: Response) => string);
 
@@ -24,22 +25,6 @@ export function emitAuthReset(): void {
   window.dispatchEvent(new Event('lox:auth-reset'));
 }
 
-// The API answers failures as `{ error: "some-code", message: "..." }`, where only `message` is
-// written for a person to read. Showing the raw body put the JSON braces and the internal error code
-// on screen, and swallowed the part that says what to do — so where a message is present, that is
-// what the user gets. A body that is not that shape still shows verbatim, as it always did.
-function readableBody(text: string): string {
-  if (!text.trim().startsWith('{')) {
-    return text;
-  }
-  try {
-    const parsed = JSON.parse(text) as { message?: unknown };
-    return typeof parsed.message === 'string' && parsed.message.trim() ? parsed.message : text;
-  } catch {
-    return text;
-  }
-}
-
 async function handleError(
   res: Response,
   errorMessage?: ErrorMessage,
@@ -50,11 +35,10 @@ async function handleError(
     emitAuthReset();
   }
   const text = includeBodyInError ? await res.text().catch(() => '') : '';
-  const fallback =
-    typeof errorMessage === 'function'
-      ? errorMessage(res)
-      : errorMessage ?? `Request failed (${res.status})`;
-  throw new Error(readableBody(text) || fallback);
+  const fallback = serviceErrorText(
+    typeof errorMessage === 'function' ? errorMessage(res) : errorMessage ?? 'Request failed',
+  );
+  throw new Error(errorTextFromBody(text, errorMessage ? fallback : `${fallback} (${res.status})`));
 }
 
 export async function requestJson<T>(url: string, options: RequestOptions = {}): Promise<T> {
@@ -64,6 +48,16 @@ export async function requestJson<T>(url: string, options: RequestOptions = {}):
     await handleError(res, errorMessage, includeBodyInError, suppressAuthReset);
   }
   return (await res.json()) as T;
+}
+
+/** For a download. The body is only read as text when it is an error. */
+export async function requestBlob(url: string, options: RequestOptions = {}): Promise<Blob> {
+  const { errorMessage, includeBodyInError, suppressAuthReset, ...init } = options;
+  const res = await fetch(url, mergeAuth(init));
+  if (!res.ok) {
+    await handleError(res, errorMessage, includeBodyInError, suppressAuthReset);
+  }
+  return res.blob();
 }
 
 export async function requestOk(url: string, options: RequestOptions = {}): Promise<void> {

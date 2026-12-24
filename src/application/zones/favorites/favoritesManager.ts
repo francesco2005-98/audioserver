@@ -34,6 +34,7 @@ export class FavoritesManager {
   private notifier: NotifierPort;
   private zoneManager: ZoneManagerFacade | null = null;
   private contentPort: ContentPort;
+  private readonly edits = new Map<number, Promise<void>>();
 
   constructor(notifier: NotifierPort, contentPort: ContentPort) {
     this.notifier = notifier;
@@ -59,6 +60,29 @@ export class FavoritesManager {
       throw new Error('zone manager not configured');
     }
     return this.zoneManager;
+  }
+
+  /**
+   * Run one change to a zone's list after the changes before it.
+   *
+   * Every edit reads the stored list, alters it and writes the whole thing back, so two that overlap
+   * would each write a list without the other's change.
+   */
+  private async edit<T>(zoneId: number, change: () => Promise<T>): Promise<T> {
+    const previous = this.edits.get(zoneId) ?? Promise.resolve();
+    const run = previous.then(change);
+    const settled = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.edits.set(zoneId, settled);
+    try {
+      return await run;
+    } finally {
+      if (this.edits.get(zoneId) === settled) {
+        this.edits.delete(zoneId);
+      }
+    }
   }
 
   private async persist(zoneId: number, items: FavoriteItem[]): Promise<FavoriteResponse> {
@@ -110,6 +134,11 @@ export class FavoritesManager {
       // to carry its length, or every zone comes up claiming to be live.
       const isRadio = isRadioAudiopath(favorite.audiopath);
       const duration = isRadio ? 0 : await this.resolveFavoriteDuration(favorite.audiopath);
+      // The lookups above take a moment, at boot of all times; somebody may have pressed play since.
+      const now = this.zones.getZoneState?.(state.id) ?? state;
+      if (now.mode !== 'stop' || now.audiopath) {
+        continue;
+      }
       this.zones.applyPatch(state.id, {
         audiopath: favorite.audiopath,
         title: favorite.title ?? favorite.name ?? '',
@@ -185,10 +214,6 @@ export class FavoritesManager {
   }
 
   public async add(zoneId: number, title: string, audiopath: string): Promise<FavoriteItem> {
-    const stored = await loadFavorites(zoneId);
-    const nextId = stored.items.length
-      ? Math.max(...stored.items.map((item) => item.id)) + 1
-      : 1;
     const state = this.zones.getState(zoneId);
     const normalizedAudiopath = normalizeFavoriteAudiopath(audiopath);
     // The owner is a Spotify account id, and `getForPlayback` puts it back as a
@@ -218,8 +243,7 @@ export class FavoritesManager {
         coverurl: state?.coverurl ?? '',
       }
       : null;
-    const item = {
-      ...createItem(nextId, stored.items.length + 1, title, normalizedAudiopath),
+    const details = {
       title: meta?.title ?? stateMeta?.title ?? title,
       name: meta?.title ?? stateMeta?.name ?? title,
       artist: meta?.artist ?? stateMeta?.artist ?? '',
@@ -227,59 +251,77 @@ export class FavoritesManager {
       coverurl: meta?.coverurl ?? stateMeta?.coverurl ?? '',
       owner: providerId ?? '',
     };
-    await this.persist(zoneId, [...stored.items, item]);
-    return item;
+    return this.edit(zoneId, async () => {
+      const stored = await loadFavorites(zoneId);
+      const nextId = stored.items.length
+        ? Math.max(...stored.items.map((entry) => entry.id)) + 1
+        : 1;
+      const item = {
+        ...createItem(nextId, stored.items.length + 1, title, normalizedAudiopath),
+        ...details,
+      };
+      await this.persist(zoneId, [...stored.items, item]);
+      return item;
+    });
   }
 
   public async remove(zoneId: number, id: number): Promise<FavoriteResponse> {
-    const stored = await loadFavorites(zoneId);
-    const items = stored.items
-      .filter((item) => item.id !== id)
-      .map((item, index) => ({ ...item, slot: index + 1 }));
-    return this.persist(zoneId, items);
+    return this.edit(zoneId, async () => {
+      const stored = await loadFavorites(zoneId);
+      const items = stored.items
+        .filter((item) => item.id !== id)
+        .map((item, index) => ({ ...item, slot: index + 1 }));
+      return this.persist(zoneId, items);
+    });
   }
 
   public async setId(zoneId: number, oldId: number, newId: number): Promise<FavoriteResponse> {
-    const stored = await loadFavorites(zoneId);
-    const items = stored.items.map((item) =>
-      item.id === oldId ? { ...item, id: newId } : item,
-    );
-    return this.persist(zoneId, items);
+    return this.edit(zoneId, async () => {
+      const stored = await loadFavorites(zoneId);
+      const items = stored.items.map((item) =>
+        item.id === oldId ? { ...item, id: newId } : item,
+      );
+      return this.persist(zoneId, items);
+    });
   }
 
   public async setName(zoneId: number, id: number, name: string): Promise<FavoriteResponse> {
-    const stored = await loadFavorites(zoneId);
-    const items = stored.items.map((item) =>
-      item.id === id ? { ...item, name, title: name } : item,
-    );
-    return this.persist(zoneId, items);
+    return this.edit(zoneId, async () => {
+      const stored = await loadFavorites(zoneId);
+      const items = stored.items.map((item) =>
+        item.id === id ? { ...item, name, title: name } : item,
+      );
+      return this.persist(zoneId, items);
+    });
   }
 
   public async reorder(zoneId: number, newOrder: readonly number[]): Promise<FavoriteResponse> {
-    const stored = await loadFavorites(zoneId);
-    const byId = new Map(stored.items.map((item) => [item.id, item]));
-    const ordered: FavoriteItem[] = [];
+    return this.edit(zoneId, async () => {
+      const stored = await loadFavorites(zoneId);
+      const byId = new Map(stored.items.map((item) => [item.id, item]));
+      const ordered: FavoriteItem[] = [];
 
-    newOrder.forEach((id) => {
-      const entry = byId.get(id);
-      if (entry) {
-        ordered.push(entry);
-      }
+      newOrder.forEach((id) => {
+        const entry = byId.get(id);
+        if (entry) {
+          ordered.push(entry);
+        }
+      });
+
+      stored.items.forEach((item) => {
+        if (!ordered.some((existing) => existing.id === item.id)) {
+          ordered.push(item);
+        }
+      });
+
+      const items = ordered.map((item, index) => ({
+        ...item,
+        slot: index + 1,
+        plus: true,
+      }));
+
+      return this.persist(zoneId, items);
     });
-
-    stored.items.forEach((item) => {
-      if (!ordered.some((existing) => existing.id === item.id)) {
-        ordered.push(item);
-      }
-    });
-
-    const items = ordered.map((item, index) => ({
-      ...item,
-      slot: index + 1,
-      plus: true,
-    }));
-
-    return this.persist(zoneId, items);
   }
 
   public async copy(zoneId: number, destinations: readonly number[]): Promise<void> {
@@ -288,11 +330,13 @@ export class FavoritesManager {
       if (dest === zoneId) {
         continue;
       }
-      await saveFavorites(dest, {
-        ...source,
-        id: dest,
-        ts: Date.now(),
-      });
+      await this.edit(dest, () =>
+        saveFavorites(dest, {
+          ...source,
+          id: dest,
+          ts: Date.now(),
+        }),
+      );
       this.notifier.notifyRoomFavoritesChanged(dest, source.items.length);
     }
   }
@@ -329,7 +373,7 @@ export class FavoritesManager {
   }
 
   public async clear(zoneId: number): Promise<void> {
-    await this.persist(zoneId, []);
+    await this.edit(zoneId, () => this.persist(zoneId, []));
   }
 }
 

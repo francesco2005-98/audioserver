@@ -179,7 +179,10 @@ export class AudioProxyHandler {
     const target = resolved.target;
 
     const contentType = upstream.headers.get('content-type') ?? 'application/octet-stream';
-    const contentLength = upstream.headers.get('content-length');
+    // fetch() has already decompressed the body, so a compressed one's length no longer fits.
+    const contentLength = upstream.headers.has('content-encoding')
+      ? null
+      : upstream.headers.get('content-length');
     const acceptRanges = upstream.headers.get('accept-ranges');
     const contentRange = upstream.headers.get('content-range');
     const icyMetaInt = upstream.headers.get('icy-metaint');
@@ -246,6 +249,13 @@ export class AudioProxyHandler {
         res.destroy(error as Error);
       }
     });
+    // pipe() only lets go of the source. A radio station has no end, so without this its
+    // connection stayed open, buffers full, for every listener who ever left.
+    if (res.destroyed) {
+      stream.destroy();
+      return;
+    }
+    res.once('close', () => stream.destroy());
     stream.pipe(res);
   }
 
@@ -461,6 +471,11 @@ export class AudioProxyHandler {
     };
 
     while (total === null || pos < total) {
+      // A client that left during a fetch has already emitted its 'close'.
+      if (res.destroyed) {
+        if (pending) await this.discardBody(pending.response, 'client left before the window', target);
+        return;
+      }
       let chunk: Response;
       let parsed: { start?: number; end: number; total: number | null } | null;
       if (pending) {
@@ -604,6 +619,10 @@ export class AudioProxyHandler {
     res: ServerResponse,
   ): Promise<{ status: 'end' | 'client-gone' | 'upstream-error'; bytes: number }> {
     const stallMs = 20_000;
+    if (res.destroyed) {
+      body.destroy();
+      return Promise.resolve({ status: 'client-gone', bytes: 0 });
+    }
     return new Promise((resolve) => {
       let bytes = 0;
       let settled = false;

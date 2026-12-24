@@ -26,8 +26,11 @@ interface StorageFilePayload {
 
 const log = createLogger('Content', 'Storage');
 const execFileAsync = promisify(execFile);
-const STORAGE_PATH = resolveDataDir('music', 'nas', 'storage.json');
-const LEGACY_STORAGE_PATH = resolveDataDir('storage', 'storages.json');
+// Holds the share passwords, so it lives outside data/music: everything in there is
+// served under /music and over the media shares.
+const STORAGE_PATH = resolveDataDir('storage', 'storages.json');
+const FORMER_STORAGE_PATH = resolveDataDir('music', 'nas', 'storage.json');
+const CREDENTIALS_DIR = resolveDataDir('storage', 'credentials');
 const NAS_DIR_TIMEOUT_MS = 3000;
 const NAS_MOUNT_TIMEOUT_MS = 8000;
 const NAS_CHECK_TIMEOUT_MS = 4000;
@@ -44,36 +47,114 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): 
 
 async function loadStorageFile(): Promise<StorageFilePayload> {
   await ensureDir(path.dirname(STORAGE_PATH));
-  await ensureDir(path.dirname(LEGACY_STORAGE_PATH));
 
-  const primary = await readJson<StorageFilePayload>(STORAGE_PATH);
-  if (primary?.storages) {
-    return { storages: primary.storages };
+  // The former file was the leading copy, so while it exists it wins. Moving it takes the
+  // passwords out of the publicly served music folder.
+  const former = await readJson<StorageFilePayload>(FORMER_STORAGE_PATH);
+  if (Array.isArray(former?.storages)) {
+    await saveStorageFile(former.storages);
+    await fsp.rm(FORMER_STORAGE_PATH, { force: true });
+    log.info('storage settings moved out of the music folder', { storages: former.storages.length });
+    return { storages: former.storages };
   }
 
-  const legacy = await readJson<StorageFilePayload>(LEGACY_STORAGE_PATH);
-  if (legacy?.storages) {
-    return { storages: legacy.storages };
-  }
-
-  return { storages: [] };
+  const current = await readJson<StorageFilePayload>(STORAGE_PATH);
+  return { storages: Array.isArray(current?.storages) ? current.storages : [] };
 }
 
 async function saveStorageFile(storages: StorageConfig[]): Promise<void> {
   await ensureDir(path.dirname(STORAGE_PATH));
-  await ensureDir(path.dirname(LEGACY_STORAGE_PATH));
   await writeJson(STORAGE_PATH, { storages });
-  // Best-effort legacy write for compatibility; failure only skips the legacy copy.
-  await bestEffort(() => writeJson(LEGACY_STORAGE_PATH, { storages }), {
+  await bestEffort(() => fsp.chmod(STORAGE_PATH, 0o600), {
     fallback: undefined,
     onError: 'debug',
     log,
-    label: 'legacy storage save failed',
+    label: 'storage file chmod failed',
   });
 }
 
+const STORAGE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/** The id names a folder that gets mounted on and cleaned up, so it must be a single plain name. */
+export function isValidStorageId(id: unknown): id is string {
+  return typeof id === 'string' && STORAGE_ID_PATTERN.test(id);
+}
+
 export function getStorageMountPath(id: string): string {
-  return path.join(resolveDataDir('music', 'nas'), String(id));
+  if (!isValidStorageId(id)) {
+    throw new Error('invalid storage id');
+  }
+  return path.join(resolveDataDir('music', 'nas'), id);
+}
+
+// Control characters would end a line of the credentials file or an argument.
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
+
+/** Refuses values that would mean something else to `mount` than what the field says. */
+function assertMountable(cfg: StorageConfig): void {
+  for (const field of ['name', 'server', 'folder', 'username', 'password', 'options'] as const) {
+    const value = cfg[field];
+    if (value === undefined || value === null) {
+      continue;
+    }
+    if (typeof value !== 'string' || CONTROL_CHARACTERS.test(value)) {
+      throw new Error(`invalid storage ${field}`);
+    }
+  }
+  if (!cfg.server || /[\s/\\,]/.test(cfg.server)) {
+    throw new Error('invalid storage server');
+  }
+  if (!cfg.folder) {
+    throw new Error('invalid storage folder');
+  }
+  // `credentials=` reads any local file and sends its login to the server named above.
+  if (splitMountOptions(cfg.options).some((opt) => /^cred(entials)?\s*=/i.test(opt))) {
+    throw new Error('invalid storage options');
+  }
+}
+
+/** Whether a stored share from elsewhere, such as a backup, is one this server would have added. */
+export function isUsableStorage(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || !isValidStorageId((value as StorageConfig).id)) {
+    return false;
+  }
+  try {
+    assertMountable(value as StorageConfig);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Where the login is handed to mount.cifs. Never inside the music folder. */
+function credentialsPathFor(id: string): string {
+  return path.join(CREDENTIALS_DIR, `${id}.cifs`);
+}
+
+/**
+ * Removes a mount folder without ever deleting what a share holds: only an empty
+ * folder goes. A recursive delete here would run on the NAS itself when the
+ * unmount did not take.
+ */
+async function removeMountFolder(id: string, mountPoint: string): Promise<void> {
+  const cleanup = { fallback: undefined, onError: 'debug', log, context: { mountPoint } } as const;
+  await bestEffort(() => fsp.rm(credentialsPathFor(id), { force: true }), {
+    ...cleanup,
+    label: 'credentials cleanup failed',
+  });
+  await bestEffort(() => fsp.rm(`${mountPoint}.mountsig`, { force: true }), {
+    ...cleanup,
+    label: 'mount signature cleanup failed',
+  });
+  if (await checkMount(mountPoint)) {
+    return;
+  }
+  await bestEffort(() => fsp.rm(path.join(mountPoint, '.cifs-credentials'), { force: true }), {
+    ...cleanup,
+    label: 'former credentials cleanup failed',
+  });
+  await bestEffort(() => fsp.rmdir(mountPoint), { ...cleanup, label: 'mount point cleanup failed' });
 }
 
 function splitMountOptions(raw?: string): string[] {
@@ -90,7 +171,7 @@ function mountAccess(userOpts: string[]): { access: 'ro' | 'rw'; rest: string[] 
 }
 
 function redactMountOptions(optString: string): string {
-  return optString.replace(/password=[^,]+/gi, 'password=***');
+  return optString.replace(/pass(word)?=[^,]+/gi, 'password=***');
 }
 
 /** Changes to server, path, credentials or options must remount. The file stores a hash, not the password. */
@@ -121,6 +202,8 @@ async function mountStorage(cfg: StorageConfig, dir: string): Promise<void> {
     throw new Error(`Unsupported storage type "${cfg.type}" (only "cifs" is supported)`);
   }
 
+  assertMountable(cfg);
+
   const unc = `//${cfg.server}/${cfg.folder}`;
   // No iocharset here: CIFS already defaults to UTF-8. Forcing iocharset=utf8
   // breaks mounts on Linux 6.6+, where nls_utf8 is built into the kernel instead
@@ -137,12 +220,15 @@ async function mountStorage(cfg: StorageConfig, dir: string): Promise<void> {
     options.push('guest');
   } else if (cfg.username) {
     if (cfg.password && cfg.password.trim()) {
-      credentialsPath = path.join(dir, '.cifs-credentials');
+      credentialsPath = credentialsPathFor(cfg.id);
       const credsPath = credentialsPath;
       const content = `username=${cfg.username}\npassword=${cfg.password}\n`;
       // Best-effort credentials file; mount will fall back to inline creds or fail later.
       await bestEffort(
-        () => fsp.writeFile(credsPath, content, { encoding: 'utf8', mode: 0o600 }),
+        async () => {
+          await fsp.mkdir(CREDENTIALS_DIR, { recursive: true, mode: 0o700 });
+          await fsp.writeFile(credsPath, content, { encoding: 'utf8', mode: 0o600 });
+        },
         {
           fallback: undefined,
           onError: 'debug',
@@ -162,9 +248,12 @@ async function mountStorage(cfg: StorageConfig, dir: string): Promise<void> {
     } else {
       options.push(`username=${cfg.username}`);
     }
-    inlineCreds.push(`username=${cfg.username}`);
-    if (cfg.password && cfg.password.trim()) {
-      inlineCreds.push(`password=${cfg.password}`);
+    // Inline options are comma-separated, so a login that contains one only works from the file.
+    if (!cfg.username.includes(',') && !cfg.password?.includes(',')) {
+      inlineCreds.push(`username=${cfg.username}`);
+      if (cfg.password && cfg.password.trim()) {
+        inlineCreds.push(`password=${cfg.password}`);
+      }
     }
   }
 
@@ -271,27 +360,31 @@ export async function listStorages(): Promise<StorageConfig[]> {
 export async function addStorage(
   config: Omit<StorageConfig, 'id'> & { id?: string },
 ): Promise<StorageConfig> {
+  const id = config.id || `storage-${Date.now()}`;
+  if (!isValidStorageId(id)) {
+    throw new Error('invalid storage id');
+  }
   const file = await loadStorageFile();
-  const id = config.id ?? `storage-${Date.now()}`;
-  if (file.storages.some((entry) => entry.id === id)) {
+  const existing = file.storages.find((entry) => entry.id === id);
+  if (existing) {
+    // This path is open to the LAN. Pointing a share at another server must not take the
+    // stored login along, or that server receives it.
+    const moved = existing.server.trim().toLowerCase() !== String(config.server ?? '').trim().toLowerCase();
+    if (moved && !config.guest && !config.password?.trim()) {
+      throw new Error('invalid storage password');
+    }
     return updateStorage(id, config);
   }
   const storage: StorageConfig = { ...config, id };
 
+  assertMountable(storage);
   const mountPoint = getStorageMountPath(storage.id);
   await ensureDir(mountPoint);
 
   try {
     await mountStorage(storage, mountPoint);
   } catch (err) {
-    // Best-effort cleanup; mount failure should not crash cleanup.
-    await bestEffort(() => fsp.rm(mountPoint, { recursive: true, force: true }), {
-      fallback: undefined,
-      onError: 'debug',
-      log,
-      label: 'mount point cleanup failed',
-      context: { mountPoint },
-    });
+    await removeMountFolder(storage.id, mountPoint);
     throw err;
   }
 
@@ -322,6 +415,8 @@ export async function updateStorage(
   const password =
     typeof patch.password === 'string' && patch.password.trim() ? patch.password : previous.password;
   const next: StorageConfig = { ...previous, ...patch, id, password };
+  // Checked before the working mount is taken down.
+  assertMountable(next);
   const mountPoint = getStorageMountPath(id);
   await ensureDir(mountPoint);
   try {
@@ -374,14 +469,17 @@ export async function deleteStorage(id: string): Promise<void> {
     log.debug('storage unmount failed', { mountPoint, message });
   }
 
-  // Best-effort cleanup; missing mount dir is fine.
-  await bestEffort(() => fsp.rm(mountPoint, { recursive: true, force: true }), {
-    fallback: undefined,
-    onError: 'debug',
-    log,
-    label: 'mount point cleanup failed',
-    context: { mountPoint },
-  });
+  // A file still playing from the share keeps a plain umount busy.
+  if (await checkMount(mountPoint)) {
+    await bestEffort(() => execFileAsync('umount', ['-l', mountPoint], { timeout: NAS_CHECK_TIMEOUT_MS }), {
+      fallback: undefined,
+      onError: 'debug',
+      log,
+      label: 'lazy umount failed',
+      context: { mountPoint },
+    });
+  }
+  await removeMountFolder(storage.id, mountPoint);
 
   const updated = file.storages.filter((entry) => entry.id !== id);
   await saveStorageFile(updated);
@@ -398,6 +496,10 @@ export async function ensureNasMounts(baseDir: string): Promise<void> {
   });
 
   for (const storage of storages) {
+    if (!isValidStorageId(storage.id)) {
+      log.warn('skipping storage with an unusable id', { id: storage.id, name: storage.name });
+      continue;
+    }
     const mountRoot = path.join(baseDir, 'nas', String(storage.id));
     const meta = { id: storage.id, name: storage.name, mountRoot };
     try {

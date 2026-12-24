@@ -16,7 +16,7 @@
  * blank while a track played. `watch` exists for that case — the caller passes something that
  * moves when playback does, and the collection re-reads on it.
  */
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError } from '@/api/client';
 import { useServer } from '@/state/ServerContext';
 import type { CollectionKind } from '@/state/zoneStore';
@@ -43,8 +43,9 @@ export function useZoneCollection<T>(
   kind: CollectionKind,
   watch: ReadonlyArray<unknown> = [],
 ): Collection<T> {
-  const { store } = useServer();
-  const [data, setData] = useState<T | null>(null);
+  const { store, status } = useServer();
+  // Kept with the zone it was read for: the previous room's list must never pass for this one's.
+  const [held, setHeld] = useState<{ zoneId: number; data: T } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [nonce, setNonce] = useState(0);
@@ -64,9 +65,29 @@ export function useZoneCollection<T>(
     });
   }, [store, zoneId, kind, refresh]);
 
+  /*
+   * Re-read once the stream is back. Invalidations sent while it was down are not repeated, and a
+   * read that failed because the server was away has nothing else to retry it.
+   */
+  const missed = useRef(false);
+  const wasOpen = useRef(false);
+  useEffect(() => {
+    if (status !== 'open') {
+      missed.current ||= wasOpen.current;
+      return;
+    }
+    wasOpen.current = true;
+    if (missed.current) {
+      missed.current = false;
+      refresh();
+    }
+  }, [status, refresh]);
+
   useEffect(() => {
     if (zoneId === null) {
-      setData(null);
+      setHeld(null);
+      setLoading(false);
+      setError(null);
       return;
     }
     // Guards against a slow response for the previous zone landing after the user has
@@ -78,13 +99,14 @@ export function useZoneCollection<T>(
         if (!current) {
           return;
         }
-        setData(result);
+        setHeld({ zoneId, data: result });
         setError(null);
       })
       .catch((err: unknown) => {
         if (!current) {
           return;
         }
+        missed.current = true;
         setError(err instanceof ApiError ? err.code : 'network-error');
       })
       .finally(() => {
@@ -99,5 +121,6 @@ export function useZoneCollection<T>(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [zoneId, nonce, ...watch]);
 
+  const data = held !== null && held.zoneId === zoneId ? held.data : null;
   return { data, loading, error, refresh };
 }

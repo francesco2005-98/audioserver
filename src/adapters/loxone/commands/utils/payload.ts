@@ -18,3 +18,30 @@ export function safeJsonParse<T>(raw: string): T | null {
     return null;
   }
 }
+
+/**
+ * Reads the encoded JSON that follows `segmentIndex` path segments.
+ *
+ * Standard base64 has '/' in its alphabet, so the payload can span several segments. The
+ * single segment is the fallback for a command that carries something after it.
+ */
+export function parseEncodedPayload<T>(command: string, segmentIndex: number): T | null {
+  const segments = command.split('/').slice(segmentIndex);
+  const candidates = [segments.join('/').split('?')[0] ?? '', segments[0] ?? ''];
+  for (const candidate of candidates) {
+    if (!candidate) {
+      continue;
+    }
+    let raw = candidate;
+    try {
+      raw = decodeURIComponent(candidate);
+    } catch {
+      // not URL-encoded
+    }
+    const parsed = safeJsonParse<T>(decodeBase64Segment(raw));
+    if (parsed !== null) {
+      return parsed;
+    }
+  }
+  return null;
+}

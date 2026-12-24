@@ -9,6 +9,8 @@ import type { OutputDiscoveryPort } from '@/ports/OutputDiscoveryPort';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createLogger } from '@/shared/logging/logger';
 import type { NotifierPort } from '@/ports/NotifierPort';
+import type { BackupPort } from '@/ports/BackupPort';
+import { buildBackupRoutes } from '@/adapters/http/adminApi/backup/backupHandlers';
 import type { ConfigPort } from '@/ports/ConfigPort';
 import type { SpotifyInputService } from '@/adapters/inputs/spotify/spotifyInputService';
 import type { ZoneTransportConfig } from '@/domain/config/types';
@@ -77,6 +79,7 @@ export type AdminApiOptions = {
   mdnsPort: MdnsPort;
   audioserverCorePeers: AudioserverCorePeerRegistry;
   alertFiles: AlertFilesPort;
+  backup: BackupPort;
   audioserverClientApi: AudioserverClientApiHandler;
   beoremoteApi: BeoremoteApiHandler;
   /** Gateway port, so handlers can build client-facing URLs. */
@@ -96,7 +99,7 @@ import { buildTidalRoutes } from '@/adapters/http/adminApi/tidal/tidalHandlers';
 import { buildAlertsRoutes } from '@/adapters/http/adminApi/alerts/alertsHandlers';
 import { buildSubsonicRoutes } from '@/adapters/http/adminApi/subsonic/subsonicHandlers';
 import { buildMqttRoutes } from '@/adapters/http/adminApi/mqtt/mqttHandlers';
-import { hasAdminUser } from '@/application/auth/localUsers';
+import { findUser, hasAdminUser } from '@/application/auth/localUsers';
 import { buildUsersRoutes } from '@/adapters/http/adminApi/users/usersHandlers';
 import type { AlertFilesPort } from '@/ports/AlertFilesPort';
 import { buildTransportsRoutes } from '@/adapters/http/adminApi/transports/transportsHandlers';
@@ -222,12 +225,16 @@ export class AdminApiHandler {
   private readonly mdns: MdnsPort;
   private readonly audioserverCorePeers: AudioserverCorePeerRegistry;
   private readonly alertFiles: AlertFilesPort;
+  private readonly backup: BackupPort;
   private readonly audioserverClientApi: AudioserverClientApiHandler;
   private readonly beoremoteApi: BeoremoteApiHandler;
   private readonly httpPort: number;
   private readonly clockOffsetTracker = new ClockOffsetTracker(this.log);
   private readonly routes: Route[];
-  private readonly sessionStore = new AdminSessionStore();
+  private readonly sessionStore = new AdminSessionStore(
+    (username) => findUser(this.configPort, username)?.admin === true,
+  );
+
   private readonly miniserverAuthClient = new MiniserverAuthClient();
 
   constructor(options: AdminApiOptions) {
@@ -265,6 +272,7 @@ export class AdminApiHandler {
     this.mdns = options.mdnsPort;
     this.audioserverCorePeers = options.audioserverCorePeers;
     this.alertFiles = options.alertFiles;
+    this.backup = options.backup;
     this.audioserverClientApi = options.audioserverClientApi;
     this.beoremoteApi = options.beoremoteApi;
     this.httpPort = options.httpPort;
@@ -414,9 +422,17 @@ export class AdminApiHandler {
         readJsonBody: (req, res, max) => readJsonBody(req, res, max),
         sendJson: (res, status, payload) => sendJson(res, status, payload),
       }),
+      ...buildBackupRoutes({
+        log: this.log,
+        backup: this.backup,
+        onSoftRestart: this.onSoftRestart,
+        readBinaryBody: (req, res, max) => readBinaryBody(req, res, max),
+        sendJson: (res, status, payload) => sendJson(res, status, payload),
+      }),
       ...buildUsersRoutes({
         log: this.log,
         configPort: this.configPort,
+        sessionStore: this.sessionStore,
         readJsonBody: (req, res, max) => readJsonBody(req, res, max),
         sendJson: (res, status, payload) => sendJson(res, status, payload),
       }),

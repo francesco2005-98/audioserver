@@ -219,12 +219,17 @@ function sameAct(a: string, b: string): boolean {
   return normalizeTitle(a.replace(/^the\s+/i, '')) === normalizeTitle(b.replace(/^the\s+/i, ''));
 }
 
+/**
+ * Letters and digits of any script. An ASCII-only class reduced every Cyrillic, Greek or Japanese
+ * name to the empty string, which made them all equal to one another. A name with no letters at
+ * all (`!!!`) is compared as it is written, for the same reason.
+ */
 function normalizeTitle(value: string): string {
-  return value
+  const folded = value
     .toLowerCase()
     .normalize('NFKD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9]+/g, '');
+    .replace(/[\u0300-\u036f]/g, '');
+  return folded.replace(/[^\p{L}\p{N}]+/gu, '') || folded.trim();
 }
 
 function dedupeNames(names: string[]): string[] {

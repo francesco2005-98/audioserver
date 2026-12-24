@@ -11,7 +11,7 @@
  * where its cloud sits. What they do have is a reference — the centre line, the two diagonals — and
  * those are drawn once per frame in the faintest ink on the deck.
  */
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { spectrumGeometry, toDb, useAnalysis } from '@/state/useAnalysis';
 
 /** Match the backing store to the box and the display's density; returns the CSS-pixel size. */
@@ -134,7 +134,8 @@ export function Scope({ zoneId, active, rate }: { zoneId: number; active: boolea
       return;
     }
     const { ctx, w, h } = surface;
-    fade(ctx, element, w, h, PHOSPHOR_FAST);
+    // With no trace to draw nothing repaints either, so the last one would stand there half faded.
+    fade(ctx, element, w, h, points?.length ? PHOSPHOR_FAST : 1);
 
     const middle = h / 2;
     if (!points || points.length === 0) {
@@ -226,7 +227,7 @@ export function Goniometer({ zoneId, active, rate }: { zoneId: number; active: b
       return;
     }
     const { ctx, w, h } = surface;
-    fade(ctx, element, w, h, PHOSPHOR_SLOW);
+    fade(ctx, element, w, h, points?.length ? PHOSPHOR_SLOW : 1);
 
     const cx = w / 2;
     const cy = h / 2;
@@ -390,31 +391,45 @@ const LOUDNESS_BOTTOM = -30;
 export function LoudnessGraph({ zoneId, active, rate }: { zoneId: number; active: boolean; rate: number }) {
   const analysis = useAnalysis(zoneId, active, rate);
   const canvas = useRef<HTMLCanvasElement>(null);
-  const history = useRef<{ momentary: number[]; shortTerm: number[]; at: number }>({
-    momentary: [],
-    shortTerm: [],
-    at: 0,
-  });
+  const history = useRef<{ momentary: number[]; shortTerm: number[] }>({ momentary: [], shortTerm: [] });
+  const latest = useRef({ momentary: analysis.loudnessMomentary, shortTerm: analysis.loudnessShort });
+  latest.current = { momentary: analysis.loudnessMomentary, shortTerm: analysis.loudnessShort };
+  /** One per second logged: the traces have moved on even when the readings have not. */
+  const [logged, setLogged] = useState(0);
 
-  const momentary = analysis.loudnessMomentary;
-  const shortTerm = analysis.loudnessShort;
   const integrated = analysis.loudnessIntegrated;
+
+  /* The history is one room's. */
+  useEffect(() => {
+    history.current = { momentary: [], shortTerm: [] };
+  }, [zoneId]);
+
+  /*
+   * Logged by the clock, not by the readings changing: a second in which they held still, or in which
+   * the room was silent, is a second all the same, and leaving it out shortens the time axis and joins
+   * the line across a gap.
+   */
+  useEffect(() => {
+    if (!active) {
+      return undefined;
+    }
+    const timer = window.setInterval(() => {
+      const log = history.current;
+      log.momentary.push(latest.current.momentary ?? Number.NaN);
+      log.shortTerm.push(latest.current.shortTerm ?? Number.NaN);
+      if (log.momentary.length > LOUDNESS_SECONDS) log.momentary.shift();
+      if (log.shortTerm.length > LOUDNESS_SECONDS) log.shortTerm.shift();
+      setLogged((count) => count + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [active, zoneId]);
 
   useEffect(() => {
     const element = canvas.current;
     if (!element) {
       return;
     }
-    const now = performance.now();
     const log = history.current;
-    if (active && now - log.at >= 1000) {
-      log.at = now;
-      log.momentary.push(momentary ?? Number.NaN);
-      log.shortTerm.push(shortTerm ?? Number.NaN);
-      if (log.momentary.length > LOUDNESS_SECONDS) log.momentary.shift();
-      if (log.shortTerm.length > LOUDNESS_SECONDS) log.shortTerm.shift();
-    }
-
     const surface = fit(element);
     if (!surface) {
       return;
@@ -510,7 +525,7 @@ export function LoudnessGraph({ zoneId, active, rate }: { zoneId: number; active
       ctx.fillText(`I ${integrated.toFixed(1)}`, w - 2, at - 4);
       ctx.textAlign = 'left';
     }
-  }, [momentary, shortTerm, integrated, active]);
+  }, [logged, integrated, zoneId]);
 
   return <canvas className="cx-sig-canvas" ref={canvas} aria-hidden="true" />;
 }

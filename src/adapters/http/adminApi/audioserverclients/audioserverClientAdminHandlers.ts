@@ -86,7 +86,7 @@ async function clientComponentFor(version: string): Promise<AudioserverClientCom
   const sha256: Record<string, string> = {};
   for (const [arch, target] of Object.entries(CLIENT_TARGETS)) {
     const url = `https://github.com/${CLIENT_REPO}/releases/download/v${clean}/audioserver-client-${clean}-${target}.tar.gz`;
-    const response = await fetch(`${url}.sha256`);
+    const response = await fetch(`${url}.sha256`, { signal: AbortSignal.timeout(10_000) });
     if (!response.ok) {
       throw new Error(`no-artifact-for-${arch}`);
     }
@@ -185,6 +185,7 @@ export function buildAudioserverClientRoutes(deps: AudioserverClientAdminHandler
           return;
         }
         const body = await deps.readJsonBody(req, res);
+        if (res.writableEnded) return;
         if (!body || typeof body !== 'object') {
           deps.sendJson(res, 400, { error: 'invalid-body' });
           return;
@@ -265,6 +266,7 @@ export function buildAudioserverClientRoutes(deps: AudioserverClientAdminHandler
       pattern: /^\/audioserverclients\/client-version$/,
       handler: async (req, res) => {
         const body = (await deps.readJsonBody(req, res)) as { version?: unknown } | null;
+        if (res.writableEnded) return;
         const version = typeof body?.version === 'string' ? body.version : '';
         let entry: AudioserverClientComponentConfig;
         try {
@@ -316,6 +318,7 @@ export function buildAudioserverClientRoutes(deps: AudioserverClientAdminHandler
         const body = (await deps.readJsonBody(req, res)) as
           | { command?: unknown; args?: unknown }
           | null;
+        if (res.writableEnded) return;
         const command = typeof body?.command === 'string' ? body.command.trim() : '';
         if (!DEVICE_COMMANDS.has(command)) {
           deps.sendJson(res, 400, {

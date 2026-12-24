@@ -190,6 +190,17 @@ export class SendspinClientSender {
         }
       }),
     );
+    // Adopt a client that is already connected: assigning it to a zone causes no new handshake,
+    // so it would stay silent until it reconnects on its own. On the next tick, as for the
+    // primary, because the zone's output is still being constructed.
+    const existing = sendspinCore.getSessionByClientId?.(this.activeClientId());
+    if (existing) {
+      queueMicrotask(() => {
+        if (this.satelliteDisposers.length) {
+          hooks.onIdentified?.(existing, null);
+        }
+      });
+    }
   }
 
   /** Tear down satellite watchers/hooks. */

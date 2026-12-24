@@ -31,9 +31,13 @@ export function clamp(value: number, min = 0, max = 1): number {
 export function horizontalDrag(
   apply: (fraction: number) => void,
   onStart?: () => void,
-  onEnd?: () => void,
+  /** `cancelled` when the browser took the gesture over instead of the finger letting go. */
+  onEnd?: (cancelled: boolean) => void,
 ): (event: React.PointerEvent) => void {
   return (event: React.PointerEvent) => {
+    if (event.pointerType === 'mouse' && event.button !== 0) {
+      return;
+    }
     // Stops the browser from starting a text selection or a scroll from the same gesture.
     event.preventDefault();
     const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
@@ -45,8 +49,8 @@ export function horizontalDrag(
     apply(at(event.clientX));
 
     const move = (moved: PointerEvent): void => apply(at(moved.clientX));
-    const up = (): void => {
-      onEnd?.();
+    const up = (ended: PointerEvent): void => {
+      onEnd?.(ended.type === 'pointercancel');
       document.removeEventListener('pointermove', move);
       document.removeEventListener('pointerup', up);
       document.removeEventListener('pointercancel', up);

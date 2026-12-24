@@ -37,6 +37,7 @@ import { useConfirm } from '../components/ConfirmDialog';
 import InlineState from '../components/InlineState';
 import Modal from '../components/Modal';
 import { copyText } from '../utils/clipboard';
+import { EMPTY_USAGE, readUsage, type Usage } from '../utils/audioserverClientUsage';
 
 /**
  * Audioserver Client devices, as a section of Setup.
@@ -77,34 +78,7 @@ type Draft = {
   requiredComponents: string[];
 };
 
-/** A room, as far as this screen needs to know one. */
-type ZoneRef = { id: number; name: string };
-
-/**
- * What the rest of the configuration already points at.
- *
- * The ids on this screen are stable, opaque strings — `audioserver-beosound9000-a01ec20a` — because a
- * zone's output holds one and renaming a room must not move the audio. Useful, and unreadable: so
- * every place a device is spoken for is resolved back to the name of the thing that spoke for it.
- */
-type Usage = {
-  /** Speaker client id → the room whose output it is. */
-  players: Record<string, ZoneRef>;
-  /** Input client id → the name of the line-in it feeds. */
-  sources: Record<string, string>;
-  /** Device id → the room using its Bluetooth radio. */
-  bluetooth: Record<string, ZoneRef>;
-  /** Device id → the room its Beoremote drives. */
-  remotes: Record<string, ZoneRef>;
-  /** Every room by id, so a number stored on a device can still be named. */
-  zones: Record<number, string>;
-};
-
-const EMPTY_USAGE: Usage = { players: {}, sources: {}, bluetooth: {}, remotes: {}, zones: {} };
-
 const REFRESH_MS = 5_000;
-const INSTALL_COMMAND =
-  'curl -fsSL https://raw.githubusercontent.com/audioserver/audioserver-client/main/install.sh | sudo bash';
 
 /** Which panel of the device dialog is on screen. */
 type View =
@@ -143,68 +117,6 @@ function remotePayload(remote: AudioserverBeoremoteConfig): AudioserverBeoremote
     typeof remote.volumeStep === 'number' ||
     typeof remote.menuPollMs === 'number';
   return carries ? { ...remote, enabled: claimed } : null;
-}
-
-function asRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
-}
-
-function text(value: unknown): string {
-  return typeof value === 'string' ? value.trim() : '';
-}
-
-/**
- * Read every reference to a Sendspin client or a Audioserver Client device out of the server config.
- *
- * Mirrors what the server itself checks before letting a device be forgotten, so the screen and the
- * refusal agree on what "in use" means.
- */
-function readUsage(raw: unknown): Usage {
-  const config = asRecord(asRecord(raw).config);
-  const usage: Usage = { players: {}, sources: {}, bluetooth: {}, remotes: {}, zones: {} };
-
-  const zones = Array.isArray(config.zones) ? config.zones : [];
-  for (const entry of zones) {
-    const zone = asRecord(entry);
-    const id = Number(zone.id);
-    if (!Number.isFinite(id)) continue;
-    const ref: ZoneRef = { id, name: text(zone.name) || `Zone ${id}` };
-    usage.zones[id] = ref.name;
-
-    const outputs = [zone.output, ...(Array.isArray(zone.transports) ? zone.transports : [])];
-    for (const candidate of outputs) {
-      const output = asRecord(candidate);
-      const clientId = text(output.clientId);
-      if (clientId) usage.players[clientId] = ref;
-      // Satellites are either bare client ids or objects carrying one.
-      for (const satellite of Array.isArray(output.satellites) ? output.satellites : []) {
-        const satelliteId =
-          typeof satellite === 'string' ? satellite.trim() : text(asRecord(satellite).clientId);
-        if (satelliteId) usage.players[satelliteId] = ref;
-      }
-    }
-
-    const inputs = asRecord(zone.inputs);
-    const bluetooth = asRecord(inputs.bluetooth);
-    if (bluetooth.enabled !== false && text(bluetooth.deviceId)) {
-      usage.bluetooth[text(bluetooth.deviceId)] = ref;
-    }
-    const remote = asRecord(inputs.beoremote);
-    if (remote.enabled !== false && text(remote.deviceId)) {
-      usage.remotes[text(remote.deviceId)] = ref;
-    }
-  }
-
-  const lineIns = asRecord(asRecord(config.inputs).lineIn);
-  for (const entry of Array.isArray(lineIns.inputs) ? lineIns.inputs : []) {
-    const input = asRecord(entry);
-    const source = asRecord(input.source);
-    if (text(source.type).toLowerCase() !== 'sendspin') continue;
-    const clientId = text(source.clientId) || text(source.client_id);
-    if (clientId) usage.sources[clientId] = text(input.name) || clientId;
-  }
-
-  return usage;
 }
 
 type Translate = ReturnType<typeof useTranslation>['t'];
@@ -498,7 +410,8 @@ export default function AudioserverClientsSection(): JSX.Element {
     setSaving((previous) => ({ ...previous, [device.deviceId]: true }));
     try {
       await saveAudioserverClient(device.deviceId, {
-        name: draft.name.trim() || undefined,
+        // Sent even when empty: leaving it out keeps the old name on the server.
+        name: draft.name.trim(),
         zoneId: draft.zoneId,
         players: draft.players,
         sources: draft.sources,
@@ -633,6 +546,10 @@ export default function AudioserverClientsSection(): JSX.Element {
     return <InlineState kind="error" title={t('audioserverClients.errors.loadFailed')} message={error} />;
   }
 
+  if (!data) {
+    return <InlineState kind="loading" title={t('audioserverClients.loading')} />;
+  }
+
   const publishedVersion = data?.components?.find((entry) => entry.name === CLIENT_COMPONENT)?.version;
 
   // The oldest thing actually running, because that is what "speakers run X" has to mean when they
@@ -674,16 +591,10 @@ export default function AudioserverClientsSection(): JSX.Element {
   return (
     <div className="audioserver-stack">
       {devices.length === 0 ? (
-        /* Nothing has registered: the install line is the only thing to do, so it is the screen. */
+        /* Nothing has registered, so how a device gets here is the screen. */
         <section className="audioserver-empty">
           <p className="audioserver-empty__title">{t('audioserverClients.emptyTitle')}</p>
           <p className="audioserver-empty__body">{t('audioserverClients.emptyBody')}</p>
-          <div className="audioserver-empty__cmd">
-            <code className="audioserver-install">{INSTALL_COMMAND}</code>
-            <div className="audioserver-install__row">
-              <CopyCommandButton />
-            </div>
-          </div>
           <p className="audioserver-empty__body">{t('audioserverClients.emptyHint')}</p>
         </section>
       ) : (
@@ -785,24 +696,6 @@ function withDraft(device: AudioserverDeviceView, draft: Draft): AudioserverDevi
       sources: draft.sources,
     },
   };
-}
-
-function CopyCommandButton(): JSX.Element {
-  const { t } = useTranslation();
-  const [copied, setCopied] = React.useState(false);
-  return (
-    <button
-      type="button"
-      className="setup-btn"
-      onClick={() => {
-        void copyText(INSTALL_COMMAND);
-        setCopied(true);
-        window.setTimeout(() => setCopied(false), 1600);
-      }}
-    >
-      {copied ? t('audioserverClients.copied') : t('audioserverClients.copyCommand')}
-    </button>
-  );
 }
 
 /* --------------------------------------------------------------- the tile -- */
@@ -2113,7 +2006,7 @@ function DeviceLog({ device }: { device: AudioserverDeviceView }): JSX.Element {
   );
 }
 
-/** How a device gets here in the first place: one line, pasted into a terminal. */
+/** How a device gets here in the first place. */
 function InstallModal({ open, onClose }: { open: boolean; onClose: () => void }): JSX.Element | null {
   const { t } = useTranslation();
   if (!open) return null;
@@ -2141,13 +2034,11 @@ function InstallModal({ open, onClose }: { open: boolean; onClose: () => void })
       </header>
       <div className="audioserver-modal__body">
         <p className="audioserver-fleet__desc">{t('audioserverClients.addBody')}</p>
-        <code className="audioserver-install">{INSTALL_COMMAND}</code>
         <p className="audioserver-note" style={{ padding: 0 }}>
           {t('audioserverClients.emptyHint')}
         </p>
       </div>
       <footer className="audioserver-modal__foot">
-        <CopyCommandButton />
         <button type="button" className="audioserver-modal__btn" onClick={onClose}>
           {t('audioserverClients.close')}
         </button>

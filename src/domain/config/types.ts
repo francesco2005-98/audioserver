@@ -74,7 +74,8 @@ export interface SystemConfig {
 export interface UserAccount {
   username: string;
   /**
-   * Stored in the clear, deliberately.
+   * Recoverable, deliberately: encrypted at rest, not hashed. A hand-written plain value works
+   * too and is encrypted on the next write.
    *
    * Subsonic's salted-token login sends `md5(password + salt)` with a
    * per-request salt, so the server must be able to compute that same digest —
@@ -106,6 +107,11 @@ export interface MiniserverConfig {
   serial: string;
   port?: number;
   protocol?: 'http' | 'https';
+  /**
+   * The address an admin login may be checked against. The project push that sets `ip` needs no
+   * login, so a changed address is used for playback at once but for logins only when confirmed.
+   */
+  loginHost?: string;
 }
 
 export interface AudioserverConfig {
@@ -154,6 +160,8 @@ export interface AudioserverConfig {
   slimprotoJsonPort?: number;
   /** Global crossfade duration in seconds between songs (0 or absent = disabled). */
   crossfadeSec?: number;
+  /** IANA time zone, e.g. `Europe/Berlin`. Sent by the Miniserver or set in the admin. */
+  timezone?: string;
 }
 
 export interface AudioserverExtensionConfig {

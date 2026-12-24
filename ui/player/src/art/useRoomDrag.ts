@@ -98,6 +98,9 @@ export function useRoomDrag(
        * fires, and keyboard users reach these controls by tabbing to them.
        */
       event.preventDefault();
+      /* A drag that ended over something else produced no click to read the flag, and it would
+         otherwise swallow this one. */
+      swallow.current = false;
       const from = { x: event.clientX, y: event.clientY };
       let dragging = false;
 
@@ -124,6 +127,10 @@ export function useRoomDrag(
         }
         /* The press has already become something else; whatever it was pressing must not also fire. */
         swallow.current = true;
+        /* Taken over by the browser (a scroll), not let go: nothing was dropped anywhere. */
+        if (upEvent.type === 'pointercancel') {
+          return;
+        }
         const target = targetAt(upEvent.clientX, upEvent.clientY);
         if (target && legal(payload, target)) {
           onDrop(payload, target);

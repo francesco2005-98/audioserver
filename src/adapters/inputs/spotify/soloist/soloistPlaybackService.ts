@@ -15,6 +15,7 @@ import {
   type SoloistRunHandle,
   type SoloistStore,
 } from '@/adapters/inputs/spotify/soloist/soloistProcess';
+import { cancelAllPairings } from '@/adapters/inputs/spotify/soloist/soloistPairing';
 import {
   SoloistTrackRun,
   type TrackRunEnd,
@@ -64,6 +65,9 @@ const STORE_WAIT_MS = 1500;
  * slow start is still a start. The run exiting ends the wait early.
  */
 const STREAM_WAIT_MS = 20_000;
+
+/** How long to wait for a stopped process to let go of its store; it is killed outright before this. */
+const PROCESS_EXIT_WAIT_MS = 5000;
 
 /** Everything that has to be true before an account can play, named so the UI can say which is not. */
 export type SoloistReadiness =
@@ -185,6 +189,18 @@ export function classifyVolumeReport(args: {
   return { follow: true, latch: null, reason: 'listener' };
 }
 
+/** A room's daemon on its way up, so it can be called off before there is a runner to stop. */
+type DaemonLaunch = { handle: SoloistRunHandle | null; ws: SoloistWsClient | null };
+
+/** A track that has been asked for and is not sounding yet. */
+type PendingStart = {
+  /** Whose store it needs; empty until that has been worked out. */
+  account: string;
+  abort: AbortController;
+  /** Resolves once the attempt is over and holds nothing any more. */
+  done: Promise<void>;
+};
+
 function urisOf(entries: SoloistQueueEntry[] | undefined): string[] {
   return (entries ?? [])
     .map((entry) => entry?.item?.uri)
@@ -267,6 +283,27 @@ export class SoloistPlaybackService {
    * room is exactly what the next room has to wait for when it asks for that same account.
    */
   private readonly draining = new Map<string, Promise<void>>();
+  /**
+   * Tracks being started, per room.
+   *
+   * A start takes seconds — up to half a minute on a slow host — and until it succeeds the run is
+   * nowhere else to be found: the next track, a stop or another room wanting the account would
+   * each meet a locked store, and the track nobody wanted any more would come up over them.
+   */
+  private readonly pendingStarts = new Map<number, PendingStart>();
+  /** The rooms that are to be Connect devices, as last synced. No other room gets a daemon. */
+  private wanted = new Set<number>();
+  private readonly launching = new Map<number, DaemonLaunch>();
+  /**
+   * Room daemons that were stopped and may not have gone yet.
+   *
+   * The same lock as `draining`, on the room's own store: a daemon started into it too early is
+   * refused, and the room is then missing from the Spotify app until its next track.
+   */
+  private readonly retiring = new Map<number, Promise<void>>();
+  /** Rooms still running the program that was replaced under them, because they were playing. */
+  private readonly outdated = new Set<number>();
+  private updating: Promise<void> | null = null;
   /** Why the last track would not start, so the screen can say something better than "no". */
   private lastFailure: TrackRunFailure | null = null;
   private readonly starting = new Map<number, Promise<ZoneRunner | null>>();
@@ -320,15 +357,18 @@ export class SoloistPlaybackService {
     }
     this.watchForBuilds();
     const wanted = new Set(zoneIds);
+    const known = new Set([...this.wanted, ...this.runners.keys(), ...this.launching.keys()]);
+    this.wanted = wanted;
     // A zone that no longer does Spotify must stop appearing in the device list, which means its
     // process has to go — there is no way to run Soloist without it advertising itself.
-    for (const [zoneId, runner] of [...this.runners]) {
+    // The run playing its queue goes with it, daemon or not: it would keep its account otherwise.
+    for (const zoneId of known) {
       if (!wanted.has(zoneId)) {
         this.log.info('zone no longer does spotify; stopping its soloist', { zoneId });
+        const cancelled = this.cancelStart(zoneId);
         this.finishTrack(zoneId);
-        runner.ws.close();
-        runner.handle.stop();
-        this.runners.delete(zoneId);
+        void this.dropDaemon(zoneId);
+        await cancelled;
         await this.audio.remove(zoneId);
       }
     }
@@ -360,9 +400,11 @@ export class SoloistPlaybackService {
       }
       this.log.info('restarting soloist so a quality change reaches this room', { zoneId });
       this.finishTrack(zoneId);
-      runner.ws.close();
-      runner.handle.stop();
-      this.runners.delete(zoneId);
+      void this.dropDaemon(zoneId);
+    }
+    // One still on its way up has read the old settings already.
+    for (const zoneId of [...this.launching.keys()]) {
+      void this.dropDaemon(zoneId);
     }
   }
 
@@ -385,7 +427,22 @@ export class SoloistPlaybackService {
     this.buildTimer.unref?.();
   }
 
-  private async updateBuild(reason: 'startup' | 'daily' | 'expired'): Promise<void> {
+  /** One check at a time: every room on an expired build asks for one within the same moment. */
+  private updateBuild(reason: 'startup' | 'daily' | 'expired'): Promise<void> {
+    this.updating ??= this.checkForBuild(reason)
+      .catch((error) => {
+        this.log.warn('soloist build check failed', {
+          reason,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      })
+      .finally(() => {
+        this.updating = null;
+      });
+    return this.updating;
+  }
+
+  private async checkForBuild(reason: 'startup' | 'daily' | 'expired'): Promise<void> {
     const installed = await probeBinary();
     const known = installed.present ? this.settings.build : undefined;
     const result = await fetchBuild(known);
@@ -405,6 +462,8 @@ export class SoloistPlaybackService {
     if (result.status === 'unchanged') {
       this.log.debug('soloist build is current', { reason });
       await this.recordBuild({ signature: result.signature });
+      // The rooms that were playing when the current one arrived.
+      await this.adoptBuild([...this.outdated]);
       return;
     }
     await this.recordBuild({
@@ -412,7 +471,7 @@ export class SoloistPlaybackService {
       digest: result.digest,
       installedAt: Date.now(),
     });
-    await this.adoptNewBuild();
+    await this.adoptBuild([...this.wanted]);
   }
 
   /**
@@ -423,26 +482,32 @@ export class SoloistPlaybackService {
    * that has 90 days left. So it waits: rooms that are idle pick it up now, the rest at the next
    * check, or whenever they next stop.
    */
-  private async adoptNewBuild(): Promise<void> {
-    const playing = [...this.runners.values()].some((runner) => runner.stream !== null);
-    if (playing) {
-      this.log.info('new soloist build installed; rooms will pick it up once they are quiet');
-      return;
-    }
-    const zoneIds = [...this.runners.keys()];
+  private async adoptBuild(zoneIds: number[]): Promise<void> {
+    const quiet: number[] = [];
     for (const zoneId of zoneIds) {
       const runner = this.runners.get(zoneId);
-      if (!runner) {
+      if (runner?.stream || runner?.owner === 'connect') {
+        this.outdated.add(zoneId);
         continue;
       }
-      runner.ws.close();
-      runner.handle.stop();
-      this.runners.delete(zoneId);
+      this.outdated.delete(zoneId);
+      quiet.push(zoneId);
+      // Including the rooms with no daemon at all: before the first build arrived there was
+      // nothing to start one from.
+      void this.dropDaemon(zoneId);
     }
-    for (const zoneId of zoneIds) {
+    if (this.outdated.size > 0) {
+      this.log.info('new soloist build installed; playing rooms will pick it up once they are quiet', {
+        zones: this.outdated.size,
+      });
+    }
+    if (quiet.length === 0) {
+      return;
+    }
+    for (const zoneId of quiet) {
       await this.ensureRunner(zoneId).catch(() => null);
     }
-    this.log.info('rooms restarted on the new soloist build', { zones: zoneIds.length });
+    this.log.info('rooms restarted on the new soloist build', { zones: quiet.length });
   }
 
   private async recordBuild(patch: {
@@ -469,19 +534,29 @@ export class SoloistPlaybackService {
 
   /** Stop every zone's Soloist, for when the backend is switched off. */
   public async stopAllZones(): Promise<void> {
-    for (const run of this.orphanRuns.values()) {
-      run.stop();
-    }
-    this.orphanRuns.clear();
-    for (const [zoneId, runner] of [...this.runners]) {
-      this.finishTrack(zoneId);
-      runner.ws.close();
-      runner.handle.stop();
-      this.runners.delete(zoneId);
-    }
+    await this.releaseEverything();
     // The cards go too. They exist for these players and nothing else, and a socket left listening
     // for a backend nobody selected is an open door onto a room with no one behind it.
     await this.audio.stop();
+  }
+
+  /** Put down every process this server started, including the ones that are still starting. */
+  private async releaseEverything(): Promise<void> {
+    this.wanted = new Set();
+    this.outdated.clear();
+    const leaving: Array<Promise<void>> = [];
+    for (const zoneId of [...this.pendingStarts.keys()]) {
+      leaving.push(this.cancelStart(zoneId));
+    }
+    for (const zoneId of new Set([...this.runners.keys(), ...this.orphanRuns.keys()])) {
+      this.finishTrack(zoneId);
+    }
+    for (const zoneId of new Set([...this.runners.keys(), ...this.launching.keys()])) {
+      leaving.push(this.dropDaemon(zoneId));
+    }
+    // Waited for because their stores stay locked until they are gone, and what follows a
+    // shutdown is as often as not a start.
+    await Promise.all([...leaving, ...this.draining.values(), ...this.retiring.values()]);
   }
 
   /** Everything that has to be true before a zone can play, named so the UI can say which is not. */
@@ -531,9 +606,85 @@ export class SoloistPlaybackService {
     return accountStore(accountId);
   }
 
+  /**
+   * Take a room's Connect daemon down, wherever it is in its life, and answer once it has gone.
+   *
+   * Removed from the map first: its exit would otherwise stop whatever run replaced it.
+   */
+  private dropDaemon(zoneId: number): Promise<void> {
+    const runner = this.runners.get(zoneId);
+    const launch = this.launching.get(zoneId);
+    this.runners.delete(zoneId);
+    this.launching.delete(zoneId);
+    // A fresh one may be asked for straight away; it must not be handed the one called off here.
+    this.starting.delete(zoneId);
+    for (const daemon of [runner, launch]) {
+      daemon?.ws?.close();
+      if (daemon?.handle) {
+        this.retire(zoneId, daemon.handle);
+      }
+    }
+    return this.retiring.get(zoneId) ?? Promise.resolve();
+  }
+
+  /** Stop a daemon and remember that its store is not free until it has actually exited. */
+  private retire(zoneId: number, handle: SoloistRunHandle): void {
+    handle.stop();
+    const gone = Promise.all([
+      this.retiring.get(zoneId),
+      Promise.race([
+        handle.done,
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, PROCESS_EXIT_WAIT_MS);
+          timer.unref?.();
+        }),
+      ]),
+    ]).then(() => {
+      if (this.retiring.get(zoneId) === gone) {
+        this.retiring.delete(zoneId);
+      }
+    });
+    this.retiring.set(zoneId, gone);
+  }
+
+  /** Call off the track this room is still starting, and answer once it holds nothing any more. */
+  private cancelStart(zoneId: number): Promise<void> {
+    const pending = this.pendingStarts.get(zoneId);
+    if (!pending) {
+      return Promise.resolve();
+    }
+    pending.abort.abort();
+    return pending.done;
+  }
+
+  /**
+   * Whether this room should have an idle daemon right now.
+   *
+   * Not while a track run is up or on its way: that run is the device, and a second one puts the
+   * room in the Spotify app twice. Nor for a room that was never synced, which covers browser tabs
+   * and a server that is shutting down.
+   */
+  private wantsDaemon(zoneId: number): boolean {
+    return this.wanted.has(zoneId) && !this.pendingStarts.has(zoneId) && !this.orphanRuns.has(zoneId);
+  }
+
+  /**
+   * Bring the idle device back once the queue has actually let go of the room.
+   *
+   * The next track, when there is one, starts within this window and is itself the device.
+   * Starting the idle daemon as well would put the room in the Spotify app twice.
+   */
+  private restoreIdleDevice(zoneId: number): void {
+    const timer = setTimeout(() => void this.ensureRunner(zoneId), 2_000);
+    timer.unref?.();
+  }
+
   private zoneName(zoneId: number): string {
     const zone = this.configPort.getConfig()?.zones?.find((z) => z.id === zoneId);
-    return zone?.name?.trim() || `Audioserver Zone ${zoneId}`;
+    const name = zone?.name?.trim() || `Zone ${zoneId}`;
+    // The account sign-in uses the same prefix. A room named only "Küche" is easy to miss
+    // in the Spotify speaker list, next to the phone and every other speaker in the house.
+    return name.startsWith('Audioserver') ? name : `Audioserver — ${name}`;
   }
 
   /** Start this zone's Soloist and connect to it, or return the one already running. */
@@ -546,12 +697,24 @@ export class SoloistPlaybackService {
     if (inFlight) {
       return inFlight;
     }
-    const promise = this.startRunner(zoneId).finally(() => this.starting.delete(zoneId));
+    if (!this.wantsDaemon(zoneId)) {
+      return null;
+    }
+    const launch: DaemonLaunch = { handle: null, ws: null };
+    this.launching.set(zoneId, launch);
+    const promise = this.startRunner(zoneId, launch).finally(() => {
+      if (this.starting.get(zoneId) === promise) {
+        this.starting.delete(zoneId);
+      }
+      if (this.launching.get(zoneId) === launch) {
+        this.launching.delete(zoneId);
+      }
+    });
     this.starting.set(zoneId, promise);
     return promise;
   }
 
-  private async startRunner(zoneId: number): Promise<ZoneRunner | null> {
+  private async startRunner(zoneId: number, launch: DaemonLaunch): Promise<ZoneRunner | null> {
     const apiKey = this.settings.apiKey?.trim();
     if (!apiKey) {
       return null;
@@ -559,6 +722,9 @@ export class SoloistPlaybackService {
     if (!(await this.audio.ensure(zoneId))) {
       return null;
     }
+
+    // The one before it may still be on its way out, holding the store.
+    await this.retiring.get(zoneId);
 
     // Stated before the process starts, because that is the only time the engine reads them — and
     // for a room, whoever signs it in gets the room's quality rather than whatever their app had
@@ -585,13 +751,20 @@ export class SoloistPlaybackService {
       return null;
     }
 
+    const env = await this.audio.childEnv(zoneId);
+    // Everything above took a moment, and the room may have been stopped, dropped or given a
+    // track in it.
+    if (this.launching.get(zoneId) !== launch || !this.wantsDaemon(zoneId)) {
+      return null;
+    }
     const handle = startPersistent({
       zoneId,
       apiKey,
       deviceName: this.zoneName(zoneId),
       wsPort,
-      env: await this.audio.childEnv(zoneId),
+      env,
     });
+    launch.handle = handle;
     void handle.expiresInDays.then((days) => {
       if (typeof days === 'number') {
         void this.recordExpiry(days);
@@ -599,8 +772,18 @@ export class SoloistPlaybackService {
     });
 
     const ws = new SoloistWsClient(zoneId, wsPort);
-    if (!(await ws.connect())) {
-      handle.stop();
+    launch.ws = ws;
+    // A process that has gone is not going to answer; waiting the whole budget for it holds up
+    // every room behind this one.
+    void handle.done.then(() => ws.close());
+    const connected = await ws.connect();
+    if (this.launching.get(zoneId) !== launch) {
+      // Dropped while it was coming up, by somebody who stopped it already.
+      return null;
+    }
+    if (!connected || !this.wantsDaemon(zoneId)) {
+      ws.close();
+      this.retire(zoneId, handle);
       return null;
     }
     // Deliberately not waiting for a login here. A zone that has never been signed in never
@@ -627,6 +810,12 @@ export class SoloistPlaybackService {
     // If the process dies the control channel goes with it; drop the runner so the next play
     // starts a fresh one rather than talking into a closed socket.
     void handle.done.then(() => {
+      // A queue playback retires this daemon on purpose and then starts its own device.
+      // The exit of the one that was retired must not take that new run down with it.
+      if (this.runners.get(zoneId) !== runner) {
+        ws.close();
+        return;
+      }
       this.log.info('soloist exited; zone will restart it on the next track', { zoneId });
       ws.close();
       this.finishTrack(zoneId);
@@ -922,6 +1111,11 @@ export class SoloistPlaybackService {
       // that the answer is already there. Without this a takeover that arrives before the player
       // has opened its stream finds no format and gives up, and nothing tries again.
       await this.audio.waitForSpec(zoneId);
+      if (!this.stillAppDriven(zoneId, runner)) {
+        // Stopped, or taken elsewhere, while the format was on its way. Going on would start a
+        // room somebody has just switched off.
+        return;
+      }
       const opened = this.openAudio(zoneId);
       if (!opened) {
         return;
@@ -933,6 +1127,10 @@ export class SoloistPlaybackService {
       return;
     }
     this.publishTrack(zoneId, track);
+  }
+
+  private stillAppDriven(zoneId: number, runner: ZoneRunner): boolean {
+    return this.runners.get(zoneId) === runner && runner.owner === 'connect';
   }
 
   /** Hand the app's queue over to the zone, so a room shows the album someone put on. */
@@ -988,7 +1186,7 @@ export class SoloistPlaybackService {
     if (track) {
       // Kept so the next track can wait for the store rather than being refused it — under the
       // account, since that is whose directory is being let go of.
-      this.draining.set(track.accountId, track.stop());
+      this.holdStore(track.accountId, track.stop());
     }
     if (!runner) {
       this.audio.discardPending(zoneId);
@@ -1007,6 +1205,18 @@ export class SoloistPlaybackService {
     this.audio.discardPending(zoneId);
   }
 
+  /** Remember that an account's store is taken until `released`, for whoever needs it next. */
+  private holdStore(accountId: string, released: Promise<void>): void {
+    const earlier = this.draining.get(accountId);
+    const held = earlier ? Promise.all([earlier, released]).then(() => undefined) : released;
+    this.draining.set(accountId, held);
+    void held.then(() => {
+      if (this.draining.get(accountId) === held) {
+        this.draining.delete(accountId);
+      }
+    });
+  }
+
   /**
    * Start a track and hand back the FIFO the engine should read.
    *
@@ -1020,36 +1230,70 @@ export class SoloistPlaybackService {
     seekPositionMs = 0,
     accountId?: string,
   ): Promise<PlaybackSource | null> {
+    const previous = this.cancelStart(zoneId);
+    if (this.pendingStarts.has(zoneId)) {
+      // It may already be past its start and waiting for the sound; this ends that as well.
+      this.finishTrack(zoneId);
+    }
+    let settle = (): void => undefined;
+    const pending: PendingStart = {
+      account: accountId ?? '',
+      abort: new AbortController(),
+      done: new Promise((resolve) => {
+        settle = resolve;
+      }),
+    };
+    this.pendingStarts.set(zoneId, pending);
+    let source: PlaybackSource | null = null;
+    try {
+      await previous;
+      source = await this.startTrack(zoneId, uri, seekPositionMs, accountId, pending);
+    } finally {
+      if (this.pendingStarts.get(zoneId) === pending) {
+        this.pendingStarts.delete(zoneId);
+      }
+      settle();
+    }
+    if (!source && !pending.abort.signal.aborted) {
+      // Nothing is sounding, so the room goes back to being a device that can be picked.
+      void this.ensureRunner(zoneId);
+    }
+    return source;
+  }
+
+  private async startTrack(
+    zoneId: number,
+    uri: string,
+    seekPositionMs: number,
+    accountId: string | undefined,
+    pending: PendingStart,
+  ): Promise<PlaybackSource | null> {
+    const { signal } = pending.abort;
     const account = accountId ?? (await this.defaultAccount());
+    pending.account = account;
     const ready = await this.readiness(account);
     if (!ready.ready) {
       this.log.warn('soloist cannot play this track yet', { zoneId, reason: ready.reason, account });
       return null;
     }
-    if (!(await this.audio.ensure(zoneId))) {
+    if (!(await this.audio.ensure(zoneId)) || signal.aborted) {
       return null;
     }
 
     // Whatever was sounding is over, and this server is deciding again — even if the app had taken
-    // the zone over a moment ago. The Connect daemon is left running: it is what keeps the room
-    // pickable in the app, and from here on nothing it says is about this room's music.
-    const runner = this.runners.get(zoneId);
+    // the zone over a moment ago. The idle Connect daemon would advertise the same room name as
+    // the run that is about to play, so it steps aside for as long as the queue holds the room.
     this.finishTrack(zoneId);
+    await this.dropDaemon(zoneId);
     // The store this run needs is the account's, and its lock outlives the kill by a moment —
     // whether the room letting go is this one or another. Waiting here is what makes a skip work,
     // and what makes an account follow a listener from one room to the next.
+    if (signal.aborted) {
+      return null;
+    }
     await this.releaseAccount(account, zoneId);
-    if (runner) {
-      runner.owner = 'queue';
-      runner.currentTrack = null;
-      runner.currentUri = null;
-      if (runner.ws.isActive) {
-        // Only when it holds the account: a room the app was playing into has to let go, or two
-        // players end up talking to one sound card and the first one to have connected is dropped
-        // mid-track without ever being told.
-        runner.ws.pause();
-        runner.ws.deactivate();
-      }
+    if (signal.aborted) {
+      return null;
     }
     // The player behind this card is replaced on every track, so what the last one played in says
     // nothing about the next: without forgetting it, the format is answered before its player has
@@ -1071,15 +1315,26 @@ export class SoloistPlaybackService {
         seekPositionMs,
         env: await this.audio.childEnv(zoneId),
         onEnd: (end) => this.onTrackEnded(zoneId, uri, end),
+        signal,
       });
     let started = await start();
-    if (!started.ok && started.failure === 'store_busy') {
+    if (!started.ok && started.failure === 'store_busy' && !signal.aborted) {
       // Every run this server knows of has been put down and waited for by now, so a store still
       // held is one taking longer to let go than its budget allowed — or a stray process from a
       // previous life of this server. One more try, and then the room is told rather than left
       // retrying a directory that may never come free.
       await new Promise((resolve) => setTimeout(resolve, STORE_WAIT_MS));
-      started = await start();
+      if (!signal.aborted) {
+        started = await start();
+      }
+    }
+    if (signal.aborted) {
+      // Another track, a stop or another room came first. That is not a failure to report, but a
+      // run that made it up regardless has to go again.
+      if (started.ok) {
+        this.holdStore(account, started.run.stop());
+      }
+      return null;
     }
     if (!started.ok) {
       this.log.warn('soloist would not play this track', {
@@ -1098,13 +1353,8 @@ export class SoloistPlaybackService {
       return null;
     }
     this.lastFailure = null;
-    if (runner) {
-      runner.track = started.run;
-    } else {
-      // A room with no Connect daemon still plays: the daemon is what makes it appear in the app,
-      // not what makes it sound. Kept here so stopping and pausing still find the run.
-      this.orphanRuns.set(zoneId, started.run);
-    }
+    // The run is the Connect device for as long as it plays. There is no idle daemon beside it.
+    this.orphanRuns.set(zoneId, started.run);
 
     // The player opens its stream a moment after it starts sounding, and every track brings a new
     // one, so this waits on every track rather than only the first of a session.
@@ -1119,11 +1369,8 @@ export class SoloistPlaybackService {
     }
     const opened = this.openAudio(zoneId);
     if (!opened) {
-      started.run.stop();
+      this.finishTrack(zoneId);
       return null;
-    }
-    if (runner) {
-      runner.stream = opened.stream;
     }
     return opened.source;
   }
@@ -1131,11 +1378,11 @@ export class SoloistPlaybackService {
   /**
    * What became of a track this server put on.
    *
-   * `ended` is left alone on purpose. The room is still hearing the last of the track out of the
-   * output's buffer, and it finishes it on its own clock the way it finishes every track — the
-   * next track's `getPlaybackSource` is what closes the stream, once the room has had what was in
-   * it. The other endings are not endings at all: the room would sit in silence for the rest of a
-   * track that has stopped arriving, so it is told.
+   * `ended` leaves the audio alone on purpose. The room is still hearing the last of the track
+   * out of the output's buffer, and it finishes it on its own clock — the next track's
+   * `getPlaybackSource` is what closes the stream. The idle Connect device comes back only if
+   * nothing else takes the room in the meantime. The other endings are not endings at all: the
+   * room would sit in silence for the rest of a track that has stopped arriving, so it is told.
    */
   private onTrackEnded(zoneId: number, uri: string, end: TrackRunEnd): void {
     const runner = this.runners.get(zoneId);
@@ -1148,8 +1395,14 @@ export class SoloistPlaybackService {
       runner.track = null;
     }
     this.orphanRuns.delete(zoneId);
+    if (current) {
+      // It ended by itself, but its process is only now on its way out — and the next track, which
+      // this ending is what starts, needs the same store.
+      this.holdStore(current.accountId, current.exited());
+    }
     if (end.reason === 'ended' || end.reason === 'stopped') {
       this.log.debug('the soloist run for this track is done', { zoneId, uri, reason: end.reason });
+      this.restoreIdleDevice(zoneId);
       return;
     }
     if (end.reason === 'taken') {
@@ -1160,10 +1413,12 @@ export class SoloistPlaybackService {
         runner.owner = 'idle';
       }
       this.controller?.transport(zoneId, 'stop');
+      this.restoreIdleDevice(zoneId);
       return;
     }
     this.log.warn('spotify playback stopped for this room', { zoneId, uri, detail: end.detail });
     this.controller?.transport(zoneId, 'stop');
+    this.restoreIdleDevice(zoneId);
   }
 
   /**
@@ -1180,9 +1435,16 @@ export class SoloistPlaybackService {
    * the same moment.
    */
   private async releaseAccount(accountId: string, forZoneId: number): Promise<void> {
+    const told = new Set<number>([forZoneId]);
     for (const [zoneId, run] of this.trackRuns()) {
       if (zoneId === forZoneId || run.accountId !== accountId) {
         continue;
+      }
+      told.add(zoneId);
+      const pending = this.pendingStarts.get(zoneId);
+      if (pending) {
+        // Sounding, but its start is still waiting for the format; that wait is over too.
+        pending.abort.abort();
       }
       this.log.info('an account is moving to another room', {
         account: accountId,
@@ -1194,11 +1456,24 @@ export class SoloistPlaybackService {
       // it is told. Nobody else is going to: this is not a stop it asked for.
       this.controller?.transport(zoneId, 'stop');
     }
-    const draining = this.draining.get(accountId);
-    if (draining) {
-      this.draining.delete(accountId);
-      await draining;
+    const called: Array<Promise<void>> = [];
+    for (const [zoneId, pending] of [...this.pendingStarts]) {
+      if (told.has(zoneId) || pending.account !== accountId || pending.abort.signal.aborted) {
+        continue;
+      }
+      // Not sounding yet, but on the same store all the same.
+      this.log.info('an account is moving to another room', {
+        account: accountId,
+        from: zoneId,
+        to: forZoneId,
+      });
+      called.push(this.cancelStart(zoneId));
+      this.controller?.transport(zoneId, 'stop');
+      this.restoreIdleDevice(zoneId);
     }
+    await Promise.all(called);
+    // Forgets itself once the store is free; see `holdStore`.
+    await this.draining.get(accountId);
   }
 
   /** Every track run this server is holding, whichever of the two places it is kept in. */
@@ -1272,12 +1547,14 @@ export class SoloistPlaybackService {
   }
 
   public async stopZone(zoneId: number, reason = 'stop'): Promise<void> {
+    const cancelled = this.cancelStart(zoneId);
     const runner = this.runners.get(zoneId);
     if (!runner) {
       // A room can be playing without a Connect daemon of its own, and its run still has to go:
       // it holds the account, and an account held for a room that stopped listening is one the
-      // next room cannot have.
+      // next room cannot have. The idle device comes back, so the room stays pickable.
       this.finishTrack(zoneId);
+      void cancelled.then(() => this.ensureRunner(zoneId));
       return;
     }
     this.log.debug('stopping soloist playback for zone', { zoneId, reason });
@@ -1378,16 +1655,7 @@ export class SoloistPlaybackService {
       clearInterval(this.buildTimer);
       this.buildTimer = null;
     }
-    for (const run of this.orphanRuns.values()) {
-      run.stop();
-    }
-    this.orphanRuns.clear();
-    for (const [zoneId, runner] of [...this.runners]) {
-      this.finishTrack(zoneId);
-      runner.ws.close();
-      runner.handle.stop();
-    }
-    this.runners.clear();
+    await Promise.all([this.releaseEverything(), cancelAllPairings()]);
     await this.audio.stop();
   }
 
@@ -1400,13 +1668,11 @@ export class SoloistPlaybackService {
    */
   public async renameZone(zoneId: number, name: string): Promise<void> {
     const runner = this.runners.get(zoneId);
-    if (!runner || runner.owner !== 'idle' || runner.track) {
+    if (runner ? runner.owner !== 'idle' || runner.track : !this.launching.has(zoneId)) {
       return;
     }
     this.log.info('restarting a room\'s soloist under its new name', { zoneId, name });
-    runner.ws.close();
-    runner.handle.stop();
-    this.runners.delete(zoneId);
+    void this.dropDaemon(zoneId);
     await this.ensureRunner(zoneId).catch(() => null);
   }
 

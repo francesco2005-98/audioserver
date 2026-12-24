@@ -31,6 +31,8 @@ const DEEZER_BF_KEY = Buffer.from('g4el58wc0zvf9na1', 'utf8');
 const DEEZER_BF_IV = Buffer.from('0001020304050607', 'hex');
 const BLOCK_SIZE = 2048;
 const DEEZER_JITTER_BUFFER_BYTES = 1024 * 1024 * 2;
+/** Bound on the lookups before a stream starts; without one a hung host hangs the play command. */
+const DEEZER_REQUEST_TIMEOUT_MS = 10_000;
 /** How long upstream may go quiet — while we are waiting on it — before we re-request. */
 const DEEZER_STALL_TIMEOUT_MS = 4000;
 /** Backstop against a pathological loop of tiny-progress resumes; a sane track needs a handful. */
@@ -411,6 +413,7 @@ export class DeezerStreamService {
           ...this.buildHeaders({ deezerArl: arl } as StreamingServiceConfig),
           'Content-Type': 'application/json',
         },
+        signal: AbortSignal.timeout(DEEZER_REQUEST_TIMEOUT_MS),
       });
       if (!res.ok) {
         const body = await safeReadText(res, '', {
@@ -455,6 +458,7 @@ export class DeezerStreamService {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ SNG_ID: trackId }),
+        signal: AbortSignal.timeout(DEEZER_REQUEST_TIMEOUT_MS),
       });
       if (!res.ok) {
         const body = await safeReadText(res, '', {
@@ -536,6 +540,7 @@ export class DeezerStreamService {
           'User-Agent': this.buildHeaders({} as StreamingServiceConfig)['User-Agent'],
         },
         body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(DEEZER_REQUEST_TIMEOUT_MS),
       });
       if (!res.ok) {
         const body = await safeReadText(res, '', {
@@ -568,6 +573,7 @@ export class DeezerStreamService {
       const url = `${DEEZER_TRACK_URL}/${encodeURIComponent(trackId)}`;
       const res = await fetch(url, {
         headers: this.buildHeaders(bridge),
+        signal: AbortSignal.timeout(DEEZER_REQUEST_TIMEOUT_MS),
       });
       if (!res.ok) {
         this.log.warn('deezer track page request failed', { status: res.status, trackId });
@@ -582,10 +588,13 @@ export class DeezerStreamService {
 
   private async fetchTrackApi(trackId: string): Promise<DeezerSongData | null> {
     try {
-      const res = await fetch(`${DEEZER_API_BASE}/track/${encodeURIComponent(trackId)}`);
+      const res = await fetch(`${DEEZER_API_BASE}/track/${encodeURIComponent(trackId)}`, {
+        signal: AbortSignal.timeout(DEEZER_REQUEST_TIMEOUT_MS),
+      });
       if (!res.ok) return null;
       const data = (await res.json()) as Record<string, any>;
-      return data as DeezerSongData;
+      // An unknown id is HTTP 200 with an `error` object, not a track.
+      return data?.error ? null : (data as DeezerSongData);
     } catch {
       return null;
     }
@@ -900,15 +909,18 @@ export function createRetryStream(
         if (idleTimer) clearTimeout(idleTimer);
         idleTimer = null;
       };
-      const armIdleTimer = (): void => {
+      const armIdleTimer = (timeoutMs = stallTimeoutMs): void => {
         stopIdleTimer();
-        idleTimer = setTimeout(() => requestController.abort(), stallTimeoutMs);
+        idleTimer = setTimeout(() => requestController.abort(), timeoutMs);
       };
       try {
         const headers: Record<string, string> = { ...session.headers };
         if (resumeOffset > 0) {
           headers.Range = `bytes=${resumeOffset}-`;
         }
+        // A CDN edge that accepts the connection and never answers stalls the track just as
+        // a silent body does, so the wait for the response is bounded too.
+        armIdleTimer(stallTimeoutMs * 3);
         const res = await fetch(url, { headers, signal: requestController.signal });
         if (!res.ok || !res.body) {
           log.debug('deezer proxy fetch rejected', { status: res.status, resumeOffset });

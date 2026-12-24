@@ -24,6 +24,7 @@ export declare class SlimClient {
     private _nextMedia;
     private _autoPlay;
     private _heartbeatTimer;
+    private _gainSent;
     private _heartbeatId;
     private readonly heartbeatSentAt;
     private pendingClockSync;

@@ -74,6 +74,13 @@ export class GoogleCastOutput implements ZoneOutput {
   private lastOutboundState: 'playing' | 'paused' | 'stopped' | null = null;
   private lastForwardedState: 'playing' | 'paused' | 'stopped' | null = null;
   private suppressRemoteStateUntil = 0;
+  /** What the zone last asked for. Connecting and loading take seconds, and it can change meanwhile. */
+  private wantedState: 'playing' | 'paused' | 'stopped' = 'stopped';
+  /** Bumped by every play, pause, resume and stop. */
+  private transportEpoch = 0;
+  private disposed = false;
+  /** A level set while the speaker was not connected; applied once it is. */
+  private pendingVolume: number | null = null;
 
   constructor(
     private readonly zoneId: number,
@@ -94,29 +101,41 @@ export class GoogleCastOutput implements ZoneOutput {
       return;
     }
     this.markOutboundState('playing');
+    const epoch = this.transportEpoch;
     await this.connect();
+    // Stopped, paused or given another track while the speaker was being dialled.
+    if (epoch !== this.transportEpoch) {
+      return;
+    }
     await this.loadStream(session);
   }
 
   public async pause(_session: PlaybackSession | null): Promise<void> {
+    this.markOutboundState('paused');
     if (this.castDevice) {
       // Best-effort pause; cast may reject during transitions.
-      this.markOutboundState('paused');
-      await bestEffort(() => this.castDevice!.media.pauseCurrent(), {
-        fallback: undefined,
-        onError: 'debug',
-        log: this.log,
-        label: 'cast pause failed',
-        context: { zoneId: this.zoneId },
-      });
+      await this.pauseReceiver();
       return;
     }
     await this.stopStream();
   }
 
+  private async pauseReceiver(): Promise<void> {
+    const device = this.castDevice;
+    if (!device) return;
+    await bestEffort(() => device.media.pauseCurrent(), {
+      fallback: undefined,
+      onError: 'debug',
+      log: this.log,
+      label: 'cast pause failed',
+      context: { zoneId: this.zoneId },
+    });
+  }
+
   public async resume(session: PlaybackSession | null): Promise<void> {
     if (!session) return;
-    if (this.castDevice) {
+    // A pause before anything was loaded leaves nothing on the receiver to resume.
+    if (this.castDevice && (this.lastLoadSignature || this.loadPromise)) {
       // Best-effort resume; cast may reject during transitions.
       this.markOutboundState('playing');
       await bestEffort(() => this.castDevice!.media.playCurrent(), {
@@ -149,12 +168,17 @@ export class GoogleCastOutput implements ZoneOutput {
   }
 
   public async dispose(): Promise<void> {
+    this.disposed = true;
+    this.markOutboundState('stopped');
     await this.stopStream();
     this.disconnect();
   }
 
   public async setVolume(level: number): Promise<void> {
-    if (!this.castDevice) return;
+    if (!this.castDevice) {
+      this.pendingVolume = level;
+      return;
+    }
     const volume = Math.max(0, Math.min(1, level / 100));
     this.markOutboundVolume(level);
     await this.castDevice.volume.setVolume(volume).catch((err: unknown) => {
@@ -180,6 +204,12 @@ export class GoogleCastOutput implements ZoneOutput {
     }
     if (signature === this.loadInFlightSignature) {
       // Avoid concurrent loads while a play/load is already running.
+      this.lastMetadataSignature = signature;
+      this.lastMetadataUpdateAt = Date.now();
+      return;
+    }
+    // A load always starts playback, so a paused or stopped receiver is left alone.
+    if (this.wantedState !== 'playing') {
       this.lastMetadataSignature = signature;
       this.lastMetadataUpdateAt = Date.now();
       return;
@@ -280,12 +310,20 @@ export class GoogleCastOutput implements ZoneOutput {
     if (this.connectPromise) {
       return this.connectPromise;
     }
-    const { connect } = await loadGoogleCastModule();
     const device = this.buildDeviceDescriptor();
 
+    // Loading the module is part of the attempt: two plays waiting for it separately each opened
+    // a connection, and the first one was never closed.
     const pending = (async (): Promise<void> => {
+      const { connect } = await loadGoogleCastModule();
       const startedAt = Date.now();
       const castDevice = await connect(device);
+      if (this.disposed) {
+        // dispose() had no client to close yet; nobody else would ever close this one.
+        castDevice.on('error', () => undefined);
+        await bestEffort(async () => castDevice.disconnect(), { fallback: undefined });
+        return;
+      }
       const durationMs = Math.max(0, Date.now() - startedAt);
       this.castDevice = castDevice;
       this.connected = true;
@@ -295,6 +333,8 @@ export class GoogleCastOutput implements ZoneOutput {
         durationMs,
       });
       castDevice.on('disconnected', (err?: Error) => {
+        // A client that was already replaced must not take the new one down with it.
+        if (this.castDevice !== castDevice) return;
         this.log.warn('Google Cast disconnected', {
           zoneId: this.zoneId,
           host: this.config.host,
@@ -303,11 +343,21 @@ export class GoogleCastOutput implements ZoneOutput {
         this.disconnect();
       });
       castDevice.on('error', (err: Error) => {
+        if (this.castDevice !== castDevice) return;
         this.log.warn('Google Cast client error', { zoneId: this.zoneId, message: err?.message });
         this.disconnect();
       });
-      castDevice.on('mediaStatusModel', (status: MediaStatusModel) => this.handleStatus(status));
-      castDevice.on('volumeChanged', (volume) => this.handleVolume(volume));
+      castDevice.on('mediaStatusModel', (status: MediaStatusModel) => {
+        if (this.castDevice === castDevice) this.handleStatus(status);
+      });
+      castDevice.on('volumeChanged', (volume) => {
+        if (this.castDevice === castDevice) this.handleVolume(volume);
+      });
+      if (this.pendingVolume !== null) {
+        void this.setVolume(this.pendingVolume).finally(() => {
+          this.pendingVolume = null;
+        });
+      }
     })();
 
     // Compare against the wrapper actually stored: a settled attempt, failed or not, must never be
@@ -335,6 +385,7 @@ export class GoogleCastOutput implements ZoneOutput {
       });
     }
     this.castDevice = null;
+    this.receiverPromise = undefined;
     this.lastLoadSignature = null;
     this.lastMetadataSignature = null;
     this.lastMediaSessionId = null;
@@ -364,6 +415,9 @@ export class GoogleCastOutput implements ZoneOutput {
         contentId: media?.contentId,
       });
       await this.ensureReceiver();
+      if (this.loadToken !== token) {
+        return;
+      }
       const now = Date.now();
       this.suppressRemoteStateUntil = Math.max(this.suppressRemoteStateUntil, now + 3000);
       let loaded = await this.loadMedia(media, {
@@ -374,6 +428,7 @@ export class GoogleCastOutput implements ZoneOutput {
       // its signature, is what left the receiver silent after a track change: the
       // cancelled load came back and won.
       if (this.loadToken !== token) {
+        await this.stopAbandonedLoad(loaded);
         return;
       }
       if (!loaded) {
@@ -394,12 +449,19 @@ export class GoogleCastOutput implements ZoneOutput {
           return;
         }
         await this.ensureReceiver();
+        if (this.loadToken !== token) {
+          return;
+        }
         loaded = await this.loadMedia(media, {
           autoplay: true,
           currentTime: 0,
         });
       }
-      if (!loaded || this.loadToken !== token) {
+      if (this.loadToken !== token) {
+        await this.stopAbandonedLoad(loaded);
+        return;
+      }
+      if (!loaded) {
         return;
       }
       this.lastLoadSignature = signature;
@@ -407,7 +469,12 @@ export class GoogleCastOutput implements ZoneOutput {
       this.lastLoadAt = Date.now();
       this.metadataLoadCooldownUntil = Date.now() + 5000;
       // Autoplay should start playback; only attempt an explicit play when we see PAUSED later.
-      void this.ensurePlayback();
+      if (this.wantedState === 'paused') {
+        // The pause went to whatever was loaded before, and this load started playing.
+        await this.pauseReceiver();
+      } else {
+        void this.ensurePlayback();
+      }
       this.log.debug('Google Cast load finished', {
         zoneId: this.zoneId,
         host: this.config.host,
@@ -426,7 +493,23 @@ export class GoogleCastOutput implements ZoneOutput {
     return this.loadPromise;
   }
 
+  /** A load the receiver took after the zone was stopped plays on, unless it is stopped too. */
+  private async stopAbandonedLoad(loaded: boolean): Promise<void> {
+    if (loaded && this.wantedState === 'stopped') {
+      await this.stopReceiver();
+    }
+  }
+
   private async stopStream(): Promise<void> {
+    // Give up a load still in flight, and forget the last one: playing it again must load it.
+    this.loadToken += 1;
+    this.loadPromise = undefined;
+    this.loadInFlightSignature = null;
+    this.lastLoadSignature = null;
+    await this.stopReceiver();
+  }
+
+  private async stopReceiver(): Promise<void> {
     if (!this.castDevice) return;
     // Best-effort stop; receiver may already be idle.
     await bestEffort(() => this.castDevice!.media.stopCurrent(), {
@@ -514,15 +597,24 @@ export class GoogleCastOutput implements ZoneOutput {
     // A muted Cast device reports level 0. Writing that back as the zone volume
     // forgets the level, so mute is applied on its own and the level is ignored
     // while the device says it is muted.
-    if (!reportedMuted && typeof volume.level === 'number' && Number.isFinite(volume.level)) {
+    // While a level is waiting to be applied, the device still reports the one it had before.
+    if (
+      !reportedMuted &&
+      this.pendingVolume === null &&
+      typeof volume.level === 'number' &&
+      Number.isFinite(volume.level)
+    ) {
       const vol = Math.min(100, Math.max(0, Math.round(volume.level * 100)));
       const now = Date.now();
       const recentlySent =
         this.lastOutboundVolumeAt != null && now - this.lastOutboundVolumeAt < 1000;
       const outboundMatches =
         this.lastOutboundVolume != null && Math.abs(vol - this.lastOutboundVolume) <= 1;
-      if (!(recentlySent && outboundMatches) && vol !== this.lastKnownVolume) {
-        this.lastKnownVolume = vol;
+      // Our own echo moves the baseline too. Compared against the level before it, turning the
+      // device back to where it was looked like no change at all.
+      const changed = vol !== this.lastKnownVolume;
+      this.lastKnownVolume = vol;
+      if (changed && !(recentlySent && outboundMatches)) {
         this.ports.zoneManager.handleCommand(this.zoneId, 'volume_set', String(vol));
       }
     }
@@ -577,6 +669,10 @@ export class GoogleCastOutput implements ZoneOutput {
   private markOutboundState(state: 'playing' | 'paused' | 'stopped'): void {
     this.lastOutboundStateAt = Date.now();
     this.lastOutboundState = state;
+    // The device follows this, so it is also what its next own change is measured against.
+    this.lastForwardedState = state;
+    this.wantedState = state;
+    this.transportEpoch += 1;
   }
 
   private buildMedia(session: PlaybackSession): any {
@@ -702,7 +798,12 @@ export class GoogleCastOutput implements ZoneOutput {
       }
       // A receiver that cannot take the lossless stream says so here. Remember it, so the next session
       // is MP3 rather than another silent start; the device's own evidence outranks our assumption.
-      if (!this.losslessFailed && this.streamProfile() === 'flac') {
+      // A cancelled load, a timeout or a lost connection says nothing about the format.
+      if (
+        !this.losslessFailed &&
+        this.streamProfile() === 'flac' &&
+        /load failed/i.test(message)
+      ) {
         this.losslessFailed = true;
         this.log.warn('Google Cast rejected the lossless stream; falling back to mp3 for this device', {
           zoneId: this.zoneId,

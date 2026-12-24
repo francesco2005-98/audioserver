@@ -14,9 +14,10 @@
 function encodeTextFrame(id, value) {
     // Encoding byte 0x00 = ISO-8859-1 (Latin-1). This is the most broadly readable
     // ID3v2.3 text encoding — simple tag scanners (e.g. B&O's gvfs) handle it where
-    // UTF-16 trips them up. Characters outside Latin-1 are dropped by 'latin1'
-    // encoding, which is acceptable for a display title, then NUL-terminated.
-    const text = Buffer.from(value, 'latin1');
+    // UTF-16 trips them up. Characters outside Latin-1 are dropped here ('latin1'
+    // encoding would keep their low byte as a wrong character), which is acceptable
+    // for a display title, then NUL-terminated.
+    const text = Buffer.from(value.replace(/[^\u0000-\u00ff]/g, ''), 'latin1');
     const body = Buffer.concat([Buffer.from([0x00]), text, Buffer.from([0x00])]);
     const header = Buffer.alloc(10);
     header.write(id, 0, 4, 'ascii');

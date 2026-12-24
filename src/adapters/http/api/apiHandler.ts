@@ -59,10 +59,13 @@ import { healthHttpStatus, type HealthReport } from '@/domain/server/health';
 import type { ServerLifecycleSnapshot } from '@/domain/server/lifecycle';
 import { serveCover } from '@/adapters/http/streams/serveCover';
 import { COVER_ART_NOW_PLAYING_SIZE, isHttpUrl } from '@/shared/coverArt';
+import { isSceneId, parseScene } from '@/domain/scenes/scene';
+import type { SceneStore } from '@/application/scenes/sceneStore';
 import { decodeBrowseRef } from '@/domain/media/browseRef';
 
 export type ApiHandlerDeps = {
   eventHub: ApiEventHub;
+  scenes: SceneStore;
   getAllZoneStates: () => ZoneState[];
   getZoneState: (zoneId: number) => ZoneState | null | undefined;
   handleCommand: (zoneId: number, command: string, payload?: string) => void;
@@ -211,6 +214,7 @@ export type ApiHandlerDeps = {
     name?: string;
     clientId?: string;
     host?: string;
+    secure?: boolean;
   }) => Promise<ApiLocalDestination | null>;
   /** Removes a local destination; false when there is no such one. */
   removeLocalDestination: (id: string) => Promise<boolean>;
@@ -353,6 +357,14 @@ const DESTINATION_ACTIONS = new Set([
   'cover',
   'alert',
 ]);
+
+/** Whether the caller speaks https, to this server or to a proxy in front of it. */
+function arrivedOverTls(req: IncomingMessage): boolean {
+  if ((req.socket as { encrypted?: boolean } | undefined)?.encrypted === true) return true;
+  const forwarded = req.headers['x-forwarded-proto'];
+  const proto = (Array.isArray(forwarded) ? forwarded[0] : forwarded)?.split(',')[0];
+  return proto?.trim().toLowerCase() === 'https';
+}
 
 /**
  * Which client is asking, when it says so.
@@ -609,6 +621,18 @@ export class ApiHandler {
     }
     if (playlistsMatch) {
       await this.handlePlaylists(req, res, method, playlistsMatch[1], url);
+      return;
+    }
+
+    const scenesMatch = /^\/scenes(?:\/([^/]+)(\/play)?)?$/.exec(pathname);
+    if (scenesMatch) {
+      if (scenesMatch[2]) {
+        await this.handlePlayScene(res, method, scenesMatch[1]!);
+      } else if (scenesMatch[1]) {
+        await this.handleScene(req, res, method, scenesMatch[1]);
+      } else {
+        await this.handleScenes(req, res, method);
+      }
       return;
     }
 
@@ -1218,6 +1242,7 @@ export class ApiHandler {
       // The address that reached us is the one address this caller is known to be able to
       // use — a configured bind address may be 0.0.0.0, or an interface it cannot route to.
       ...(req.headers.host ? { host: req.headers.host } : {}),
+      ...(arrivedOverTls(req) ? { secure: true } : {}),
     });
     if (!destination) {
       this.sendJson(res, 501, {
@@ -1334,6 +1359,120 @@ export class ApiHandler {
       return;
     }
     this.sendJson(res, 405, { error: 'method-not-allowed' });
+  }
+
+  private async handleScenes(req: IncomingMessage, res: ServerResponse, method: string): Promise<void> {
+    if (method === 'GET') {
+      this.sendJson(res, 200, { scenes: await this.deps.scenes.list() });
+      return;
+    }
+    if (method !== 'POST') {
+      this.sendJson(res, 405, { error: 'method-not-allowed' });
+      return;
+    }
+    const body = await this.readJsonOrBadRequest(req, res);
+    if (!body) return;
+    if (body.id !== undefined && !isSceneId(body.id)) {
+      this.sendJson(res, 400, { error: 'invalid-id' });
+      return;
+    }
+    const parsed = parseScene(body);
+    if ('invalid' in parsed) {
+      this.sendJson(res, 400, { error: `invalid-${parsed.invalid}` });
+      return;
+    }
+    const added = await this.deps.scenes.add(parsed.scene, body.id);
+    if (!added) {
+      this.sendJson(res, 409, { error: 'too-many-scenes' });
+      return;
+    }
+    if (added.created) {
+      await this.publishScenes();
+    }
+    this.sendJson(res, added.created ? 201 : 200, added.scene);
+  }
+
+  private async handleScene(
+    req: IncomingMessage,
+    res: ServerResponse,
+    method: string,
+    id: string,
+  ): Promise<void> {
+    if (method === 'PATCH') {
+      const body = await this.readJsonOrBadRequest(req, res);
+      if (!body) return;
+      const name = typeof body.name === 'string' ? body.name.trim().slice(0, 120) : '';
+      if (!name) {
+        this.sendJson(res, 400, { error: 'invalid-name' });
+        return;
+      }
+      const renamed = await this.deps.scenes.rename(id, name);
+      if (!renamed) {
+        this.sendJson(res, 404, { error: 'scene-not-found' });
+        return;
+      }
+      await this.publishScenes();
+      this.sendJson(res, 200, renamed);
+      return;
+    }
+    if (method === 'DELETE') {
+      if (!(await this.deps.scenes.remove(id))) {
+        this.sendJson(res, 404, { error: 'scene-not-found' });
+        return;
+      }
+      await this.publishScenes();
+      res.writeHead(204).end();
+      return;
+    }
+    this.sendJson(res, 405, { error: 'method-not-allowed' });
+  }
+
+  /**
+   * Group, then volumes, then play, in the order that sounds right: the music lands in every room
+   * from its first note, and no room starts at last night's level.
+   *
+   * A room that left the house since is skipped and named in `rejected`. Only the leading room is
+   * needed, since without it there is nothing to play on.
+   */
+  private async handlePlayScene(res: ServerResponse, method: string, id: string): Promise<void> {
+    if (method !== 'POST') {
+      this.sendJson(res, 405, { error: 'method-not-allowed' });
+      return;
+    }
+    const scene = await this.deps.scenes.get(id);
+    const leader = scene?.rooms[0];
+    if (!scene || !leader) {
+      this.sendJson(res, 404, { error: 'scene-not-found' });
+      return;
+    }
+    // A scene of one room means that room alone, so its group is dissolved.
+    const others = scene.rooms.slice(1).map((entry) => entry.id);
+    const group = this.deps.setGroup(leader.id, others.length > 0 ? [leader.id, ...others] : []);
+    if (!group) {
+      this.sendJson(res, 404, { error: 'zone-not-found' });
+      return;
+    }
+    for (const entry of scene.rooms) {
+      if (this.deps.getZoneState(entry.id)) {
+        this.deps.handleCommand(entry.id, 'volume', String(entry.volume));
+      }
+    }
+    try {
+      await this.deps.playContent(leader.id, scene.uri);
+    } catch (error) {
+      this.log.warn('scene did not start', {
+        scene: scene.id,
+        message: error instanceof Error ? error.message : String(error),
+      });
+      this.sendJson(res, 502, { error: 'scene-play-failed' });
+      return;
+    }
+    this.sendJson(res, 200, { rejected: group.rejected });
+  }
+
+  private async publishScenes(): Promise<void> {
+    const { length } = await this.deps.scenes.list();
+    this.deps.eventHub.publishCollectionChanged({ type: 'scenes.changed', count: length });
   }
 
   private async handlePlaylistItems(

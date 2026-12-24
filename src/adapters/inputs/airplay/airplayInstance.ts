@@ -69,11 +69,14 @@ export class AirplayInstance {
   private coverArt?: CoverArtPayload;
   private coverUrl?: string;
   private lastPublishedMetadata?: string;
-  private currentVolume = 0;
+  /** The last level the sender asked for; unknown until it has asked for one, 0 included. */
+  private currentVolume: number | null = null;
   private sessionActive = false;
   private currentElapsedSec = 0;
   private currentDurationSec = 0;
   private receiver: AirPlayReceiver | null = null;
+  /** Moves on with every start and stop, so a receiver that comes up late knows it is not wanted. */
+  private generation = 0;
   private advertisement: MdnsRegistration | null = null;
   /** The streaming device's remote-control identity, for play/pause/skip back at it. */
   private dacpId: string | null = null;
@@ -171,6 +174,7 @@ export class AirplayInstance {
   }
 
   private async startServer(): Promise<void> {
+    const generation = ++this.generation;
     const { portBase, portRange } = this.resolvePorts();
     const host = this.resolveHostAddress();
     this.httpHost = host;
@@ -182,6 +186,12 @@ export class AirplayInstance {
     });
     try {
       const { receiver, advertisement } = await this.listenOnFreePort(portBase, portRange);
+      if (generation !== this.generation) {
+        // Stopped or renamed while it was binding. Keeping it would leave a room in every phone's
+        // list, under a name it no longer has, that nothing here could take down again.
+        receiver.stop();
+        return;
+      }
       this.receiver = receiver;
 
       // The receiver deliberately publishes nothing itself, so the service that
@@ -214,6 +224,9 @@ export class AirplayInstance {
         address: addresses?.[0] ?? host,
       });
     } catch (error) {
+      if (generation !== this.generation) {
+        return;
+      }
       this.receiver = null;
       this.log.error('failed to start airplay receiver', {
         zoneId: this.zoneId,
@@ -281,6 +294,7 @@ export class AirplayInstance {
   }
 
   private async stopServer(): Promise<void> {
+    this.generation += 1;
     if (this.receiver !== null) {
       try {
         this.receiver?.stop();
@@ -709,8 +723,9 @@ export class AirplayInstance {
     if (!Number.isFinite(raw)) {
       return;
     }
-    const interpreted =
-      raw <= 1 && raw >= 0 ? Math.round(raw * 100) : raw <= 0 && raw >= -144 ? mapDbToPercent(raw) : Math.round(raw);
+    // The receiver has made a percentage of it already, so a 1 is one percent. Read as a fraction,
+    // the quietest step of the slider was full volume.
+    const interpreted = raw < 0 && raw >= -144 ? mapDbToPercent(raw) : Math.round(raw);
     const volume = Math.max(0, Math.min(100, interpreted));
     if (volume === this.currentVolume) {
       return;
@@ -846,6 +861,8 @@ export class AirplayInstance {
     if (elapsedProvided) {
       const elapsedSec = Math.max(0, Math.round(elapsedMs !== undefined ? elapsedMs / 1000 : elapsedSeconds!));
       this.currentElapsedSec = elapsedSec;
+      // Counting goes on from here, or the next packet puts the clock back to where it was.
+      this.pcmBytesTotal = this.bytesPerSecond() * elapsedSec;
       const player = this.playerRegistry.getPlayer(this.zoneId);
       if (player) {
         player.updateTiming(elapsedSec, this.currentDurationSec);
@@ -863,8 +880,12 @@ export class AirplayInstance {
       (album && resolvedAlbum !== prevAlbum);
     if (trackChanged) {
       this.trackToken += 1;
-      this.pcmBytesTotal = 0;
-      this.currentElapsedSec = 0;
+      // The first name a session gives its track is not a change of track: the position that came
+      // before it belongs to this very one.
+      if (prevTitle || prevArtist || prevAlbum) {
+        this.pcmBytesTotal = 0;
+        this.currentElapsedSec = 0;
+      }
       this.lastTimingPushMs = 0;
       if (!durationProvided) {
         this.currentDurationSec = 0;
@@ -872,9 +893,9 @@ export class AirplayInstance {
       }
       const player = this.playerRegistry.getPlayer(this.zoneId);
       if (player) {
-        player.updateTiming(0, this.currentDurationSec);
+        player.updateTiming(this.currentElapsedSec, this.currentDurationSec);
       } else {
-        this.controller.updateTiming(this.zoneId, 0, this.currentDurationSec);
+        this.controller.updateTiming(this.zoneId, this.currentElapsedSec, this.currentDurationSec);
       }
     }
 
@@ -907,9 +928,9 @@ export class AirplayInstance {
         playbackSource,
         this.buildPlaybackMetadata(),
       );
-      this.pcmBytesTotal = 0;
+      // A sender joining in the middle of a track says where it is before the first audio arrives.
+      this.pcmBytesTotal = this.bytesPerSecond() * this.currentElapsedSec;
       this.lastTimingPushMs = Date.now();
-      this.currentElapsedSec = 0;
       this.currentDurationSec = this.currentMetadata.duration || 0;
       this.publishMetadata();
       return;
@@ -1065,6 +1086,10 @@ export class AirplayInstance {
     this.pcmLogged = false;
     this.pcmBytesTotal = 0;
     this.lastTimingPushMs = 0;
+  }
+
+  private bytesPerSecond(): number {
+    return (this.pcmSampleRate || DEFAULT_SAMPLE_RATE) * (this.pcmChannels || DEFAULT_CHANNELS) * 2;
   }
 
   private handlePcmTimingUpdate(bytes: number): void {

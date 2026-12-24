@@ -8,7 +8,7 @@ import {
   server as WebSocketServer,
 } from 'websocket';
 import { createLogger } from '@/shared/logging/logger';
-import type { LoxoneHttpConfig } from '@/config/loxone';
+import { loxoneIdentification, type LoxoneHttpConfig } from '@/config/loxone';
 import { LoxoneCommandProcessor } from '@/adapters/loxone/http/commandProcessor';
 import { LoxoneUdpDiscovery } from '@/adapters/loxone/http/loxoneUdpDiscovery';
 import { createDualProtocolServer } from '@/adapters/loxone/http/protocolDispatcher';
@@ -17,11 +17,20 @@ import type { LoxoneServerOptions } from '@/adapters/loxone/http/types';
 import { formatCommand } from '@/adapters/loxone/commands/utils/commandFormatter';
 import type { ConnectionRegistry } from '@/adapters/loxone/ws/connectionRegistry';
 import type { ServerHeartbeat } from '@/adapters/loxone/ws/serverHeartbeat';
-import { LoxoneMdnsAdvertiser } from '@/adapters/loxone/http/loxoneMdnsAdvertiser';
-import type { MdnsPort } from '@/ports/MdnsPort';
+import { describePayload, loxonePairingMonitor } from '@/adapters/loxone/pairingMonitor';
 import type { LoxoneWsNotifier } from '@/adapters/loxone/ws/notifier';
 import type { ZoneManagerFacade } from '@/application/zones/createZoneManager';
 import type { ConfigPort } from '@/ports/ConfigPort';
+
+const LOXONE_MAX_COMMAND_BYTES = 16 * 1024 * 1024;
+/** Uploaded alert sounds are the largest thing sent here. */
+const LOXONE_MAX_BODY_BYTES = 64 * 1024 * 1024;
+
+class BodyTooLargeError extends Error {
+  constructor() {
+    super('request body too large');
+  }
+}
 
 interface ServerRuntime {
   definition: LoxoneServerOptions;
@@ -45,8 +54,6 @@ export interface LoxoneHttpServiceOptions {
   configPort: ConfigPort;
   /** Pushes the current group list. The boot restore broadcasts before any client exists. */
   groupSync?: { broadcastGroupState: () => void };
-  /** Bonjour for clients that look the Audioserver up by name. */
-  mdns?: MdnsPort;
 }
 
 /**
@@ -57,14 +64,12 @@ export class LoxoneHttpService {
   private readonly processor: LoxoneCommandProcessor;
   private readonly servers: ServerRuntime[] = [];
   private readonly udpDiscovery = new LoxoneUdpDiscovery();
-  private readonly mdnsAdvertiser: LoxoneMdnsAdvertiser | null;
 
   constructor(
     private readonly config: LoxoneHttpConfig,
     private readonly options: LoxoneHttpServiceOptions,
   ) {
     this.processor = options.processor;
-    this.mdnsAdvertiser = options.mdns ? new LoxoneMdnsAdvertiser(options.mdns) : null;
   }
 
   public async start(): Promise<void> {
@@ -76,18 +81,15 @@ export class LoxoneHttpService {
     }
 
     this.udpDiscovery.start(this.config, this.options.configPort);
-    this.refreshAnnouncement();
-    this.options.serverHeartbeat.start(this.options.configPort);
 
     this.log.info('loxone servers ready', {
       ports: this.config.servers.map((s) => s.port).join(', '),
       tls: tls ? 'enabled' : 'disabled',
+      serial: this.currentSerial(),
     });
   }
 
   public async stop(): Promise<void> {
-    this.options.serverHeartbeat.stop();
-    this.mdnsAdvertiser?.stop();
     this.udpDiscovery.stop();
     const runtimes = [...this.servers];
     this.servers.length = 0;
@@ -121,14 +123,23 @@ export class LoxoneHttpService {
           name: definition.name,
           message,
         });
-        res.writeHead(500, { 'Content-Type': 'application/json' });
+        if (res.headersSent) {
+          res.destroy();
+          return;
+        }
+        res.writeHead(error instanceof BodyTooLargeError ? 413 : 500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'loxone-http-internal-error' }));
       });
     };
 
-    const httpServer = http.createServer(requestListener);
+    // The project arrives as one base64 command. Node's 16 KB header limit and the
+    // WebSocket library's 64 KB frame limit both cut it off on a real installation.
+    const httpServer = http.createServer({ maxHeaderSize: LOXONE_MAX_COMMAND_BYTES }, requestListener);
     const httpsServer = tlsContext
-      ? https.createServer({ cert: tlsContext.cert, key: tlsContext.key }, requestListener)
+      ? https.createServer(
+          { cert: tlsContext.cert, key: tlsContext.key, maxHeaderSize: LOXONE_MAX_COMMAND_BYTES },
+          requestListener,
+        )
       : null;
     const listener = createDualProtocolServer(httpServer, httpsServer);
 
@@ -138,6 +149,8 @@ export class LoxoneHttpService {
     const wsServer = new WebSocketServer({
       httpServer: wsTargets,
       autoAcceptConnections: true,
+      maxReceivedFrameSize: LOXONE_MAX_COMMAND_BYTES,
+      maxReceivedMessageSize: LOXONE_MAX_COMMAND_BYTES,
     });
 
     wsServer.on('connect', (connection) =>
@@ -154,23 +167,33 @@ export class LoxoneHttpService {
   }
 
   private listen(runtime: ServerRuntime): Promise<void> {
+    const { name, port } = runtime.definition;
     return new Promise((resolve, reject) => {
       runtime.listener
-        .listen(runtime.definition.port, this.options.host, () => {
+        .listen(port, this.options.host, () => {
           this.log.info('loxone server listening', {
-            name: runtime.definition.name,
-            port: runtime.definition.port,
+            name,
+            port,
             tls: runtime.tlsEnabled ? 'dual' : 'plain',
           });
+          loxonePairingMonitor.listener(name, port);
           resolve();
         })
-        .on('error', reject);
+        .on('error', (error) => {
+          this.log.error('loxone server could not listen', {
+            name,
+            port,
+            message: error instanceof Error ? error.message : String(error),
+          });
+          loxonePairingMonitor.listener(name, port, error);
+          reject(error);
+        });
     });
   }
 
-  /** Republish Bonjour after a rename. The UDP answer is rebuilt on each probe. */
-  public refreshAnnouncement(): void {
-    this.mdnsAdvertiser?.publish(this.config, this.options.configPort);
+  private currentSerial(): string {
+    const stored = this.options.configPort.getSystemConfig()?.audioserver?.macId;
+    return stored?.trim().toUpperCase() || this.config.macAddress;
   }
 
   private async handleHttp(
@@ -190,6 +213,7 @@ export class LoxoneHttpService {
       this.sendOptions(res);
       return;
     }
+    loxonePairingMonitor.command(definition.name, req.socket.remoteAddress ?? null, url);
 
     const body = await this.readBody(req);
     const response = await this.processor.execute(url, body);
@@ -206,11 +230,17 @@ export class LoxoneHttpService {
     definition: LoxoneServerOptions,
     connection: WebSocketConnection,
   ): void {
-    connection.sendUTF(definition.identification);
+    const serial = this.currentSerial();
+    connection.sendUTF(loxoneIdentification(this.config, definition.name, serial));
     this.options.connectionRegistry.registerConnection(connection);
-    // The search answer names the app port. A Miniserver that connects there
-    // must see the same hardware event as one that connects to the other port.
-    this.options.serverHeartbeat.emit(this.options.configPort);
+    loxonePairingMonitor.connection(definition.name, connection.socket.remoteAddress ?? null);
+    if (definition.name === 'msHttp') {
+      this.log.info('miniserver connected', {
+        remote: connection.socket.remoteAddress,
+        serial,
+      });
+      this.options.serverHeartbeat.emit(this.options.configPort);
+    }
 
     // A client sees nothing until something changes, and an idle zone never
     // changes — so send the current state of every zone on connect. It goes
@@ -252,10 +282,18 @@ export class LoxoneHttpService {
     definition: LoxoneServerOptions,
   ): Promise<void> {
     if (message.type !== 'utf8') {
+      if (loxonePairingMonitor.capturing) {
+        loxonePairingMonitor.record(
+          definition.name,
+          connection.socket.remoteAddress ?? null,
+          `binary frame, ${describePayload(message.binaryData)}`,
+        );
+      }
       return;
     }
 
     const command = message.utf8Data ?? '';
+    loxonePairingMonitor.command(definition.name, connection.socket.remoteAddress ?? null, command);
     this.log.spam('loxone ws message received', {
       name: definition.name,
       command: formatCommand(command),
@@ -263,11 +301,16 @@ export class LoxoneHttpService {
     });
     try {
       const response = await this.processor.execute(command);
-      connection.sendUTF(response);
+      // Commands can outlive the socket; an answer to a closed one has nowhere to go.
+      if (connection.connected) {
+        connection.sendUTF(response);
+      }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       this.log.error('ws handler error', { name: definition.name, msg });
-      connection.sendUTF('');
+      if (connection.connected) {
+        connection.sendUTF('');
+      }
     }
   }
 
@@ -283,7 +326,12 @@ export class LoxoneHttpService {
 
   private async readBody(req: IncomingMessage): Promise<Buffer | undefined> {
     const chunks: Buffer[] = [];
+    let total = 0;
     for await (const chunk of req) {
+      total += (chunk as Buffer).length;
+      if (total > LOXONE_MAX_BODY_BYTES) {
+        throw new BodyTooLargeError();
+      }
       chunks.push(chunk as Buffer);
     }
 

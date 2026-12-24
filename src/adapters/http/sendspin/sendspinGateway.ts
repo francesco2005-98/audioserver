@@ -103,13 +103,13 @@ export class SendspinGateway {
         this.knownClients.delete(clientId);
       }
     }
-    this.reconcileBrowserZones(browserNames);
+    this.reconcileBrowserZones(browserNames, activeClients);
   }
 
   /** Create a zone for each connected browser client, remove zones whose client
    *  has gone. Register/unregister are async; guard with `pendingBrowser` so a
    *  slow call isn't started twice across polls. */
-  private reconcileBrowserZones(active: Map<string, string>): void {
+  private reconcileBrowserZones(active: Map<string, string>, connected: Set<string>): void {
     const registry = this.browserZoneRegistry;
     if (!registry) return;
 
@@ -143,8 +143,24 @@ export class SendspinGateway {
     const known = new Map<string, number>(
       registry.list().map((record) => [record.serial, record.zoneId]),
     );
+    // Forget zones something else removed, `DELETE /destinations/local/{serial}` say. A deadline
+    // left behind would reap the serial's next zone at once, and a leftover zone would keep its
+    // browser from getting a new one.
+    for (const serial of this.teardownDeadlines.keys()) {
+      if (!known.has(serial)) this.teardownDeadlines.delete(serial);
+    }
+    for (const serial of this.browserZones.keys()) {
+      if (!known.has(serial) && !active.has(serial) && !this.pendingBrowser.has(serial)) {
+        this.browserZones.delete(serial);
+      }
+    }
     for (const [serial, zoneId] of known) {
-      if (active.has(serial) || this.pendingBrowser.has(serial)) continue;
+      if (this.pendingBrowser.has(serial)) continue;
+      // Any id counts: one registered through the API need not carry the browser prefix.
+      if (connected.has(serial)) {
+        this.teardownDeadlines.delete(serial);
+        continue;
+      }
       const deadline = this.teardownDeadlines.get(serial);
       if (deadline === undefined) {
         // First poll that sees this client gone. An intentional leave

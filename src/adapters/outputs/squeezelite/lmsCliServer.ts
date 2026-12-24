@@ -11,9 +11,13 @@ type JsonRpcRequest = {
   params?: [string, Array<string | number>];
 };
 
+/** More than any CLI line or JSON-RPC request a controller sends; the rest is not one. */
+const MAX_REQUEST_BYTES = 1024 * 1024;
+
 export class LmsCliServer {
   private readonly log = createLogger('Output', 'SqueezeliteCLI');
   private telnetServer: net.Server | null = null;
+  private readonly telnetClients = new Set<net.Socket>();
   private jsonServer: http.Server | null = null;
 
   constructor(
@@ -57,13 +61,24 @@ export class LmsCliServer {
   }
 
   public async stop(): Promise<void> {
+    // `close` waits for every open connection, and a controller keeps its CLI session open for
+    // as long as it runs, so the connections have to go first.
     if (this.telnetServer) {
-      await new Promise<void>((resolve) => this.telnetServer?.close(() => resolve()));
+      const server = this.telnetServer;
       this.telnetServer = null;
+      const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+      for (const socket of this.telnetClients) {
+        socket.destroy();
+      }
+      this.telnetClients.clear();
+      await closed;
     }
     if (this.jsonServer) {
-      await new Promise<void>((resolve) => this.jsonServer?.close(() => resolve()));
+      const server = this.jsonServer;
       this.jsonServer = null;
+      const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+      server.closeAllConnections();
+      await closed;
     }
   }
 
@@ -110,21 +125,37 @@ export class LmsCliServer {
   }
 
   private handleTelnetClient(socket: net.Socket): void {
+    this.telnetClients.add(socket);
+    socket.on('close', () => this.telnetClients.delete(socket));
+    // Without a listener a client that resets its connection takes the whole server down.
+    socket.on('error', (err) => {
+      this.log.debug('cli client connection failed', { message: err.message });
+    });
     socket.setEncoding('utf8');
     let buffer = '';
     socket.on('data', (chunk) => {
       buffer += chunk;
+      if (buffer.length > MAX_REQUEST_BYTES) {
+        socket.destroy();
+        return;
+      }
       let idx = buffer.indexOf('\n');
       while (idx >= 0) {
         const raw = buffer.slice(0, idx).trim();
         buffer = buffer.slice(idx + 1);
         idx = buffer.indexOf('\n');
         if (!raw) continue;
-        void this.handleCliLine(raw).then((response) => {
-          if (response) {
-            socket.write(response + '\n');
-          }
-        });
+        this.handleCliLine(raw)
+          .then((response) => {
+            if (response && socket.writable) {
+              socket.write(response + '\n');
+            }
+          })
+          .catch((err) => {
+            this.log.debug('cli command failed', {
+              message: err instanceof Error ? err.message : String(err),
+            });
+          });
       }
     });
   }
@@ -133,7 +164,7 @@ export class LmsCliServer {
     const parts = line
       .trim()
       .split(/\s+/)
-      .map((part) => decodeURIComponent(part));
+      .map((part) => decodeCliToken(part));
     if (parts.length === 0) return null;
     let playerId = '';
     let command = '';
@@ -281,14 +312,18 @@ export class LmsCliServer {
     const arg = args[1];
     if (subcommand === 'volume') {
       if (arg === '?') return { _mixer: player.volumeLevel };
-      if (typeof arg === 'number') {
-        await player.volumeSet(Math.max(0, Math.min(100, Math.round(arg))));
+      // JSON-RPC controllers send numbers as strings, and a sign makes the value a step.
+      const value = toNumber(arg, NaN);
+      if (Number.isFinite(value)) {
+        const target = /^[+-]/.test(String(arg).trim()) ? player.volumeLevel + value : value;
+        await player.volumeSet(Math.max(0, Math.min(100, Math.round(target))));
       }
     }
     if (subcommand === 'muting') {
       if (arg === '?') return { _mixer: Number(player.connected ? 0 : 1) };
-      if (typeof arg === 'number') {
-        await player.mute(Boolean(arg));
+      const value = toNumber(arg, NaN);
+      if (Number.isFinite(value)) {
+        await player.mute(Boolean(value));
       }
     }
     return {};
@@ -346,7 +381,15 @@ export class LmsCliServer {
 function readBody(req: http.IncomingMessage): Promise<string> {
   return new Promise((resolve) => {
     let data = '';
-    req.on('data', (chunk) => (data += chunk));
+    // Decoded as one stream, so a character split over two chunks stays whole.
+    req.setEncoding('utf8');
+    req.on('data', (chunk: string) => {
+      data += chunk;
+      if (data.length > MAX_REQUEST_BYTES) {
+        resolve('');
+        req.destroy();
+      }
+    });
     req.on('end', () => resolve(data));
     req.on('error', () => resolve(''));
   });
@@ -438,7 +481,21 @@ function formatCliResponse(
   if (data) {
     parts.push(...flattenCliData(data));
   }
-  return parts.join(' ').trim();
+  return parts.map(encodeCliToken).join(' ').trim();
+}
+
+/** Tokens are separated by spaces, so a value containing one ("Living Room") is escaped. */
+function encodeCliToken(value: string): string {
+  return encodeURIComponent(value).replace(/%3A/g, ':');
+}
+
+/** A token that is not valid percent-encoding is taken as it was typed. */
+function decodeCliToken(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
 }
 
 function flattenCliData(source: Record<string, unknown>): string[] {

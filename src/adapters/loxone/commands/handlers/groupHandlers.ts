@@ -197,6 +197,11 @@ async function audioGroupedVolume(
   const plus = new Set(['+', 'plus', 'up']);
   const minus = new Set(['-', 'minus', 'down']);
 
+  // clampVolume turns anything unreadable into 0, which would silence the whole group.
+  if (!plus.has(valueToken) && !minus.has(valueToken) && !Number.isFinite(Number(valueToken))) {
+    return buildResponse(command, 'grouped_volume', { players });
+  }
+
   for (const zoneId of zoneIds) {
     const state = zoneManager.getState(zoneId);
     if (!state) {

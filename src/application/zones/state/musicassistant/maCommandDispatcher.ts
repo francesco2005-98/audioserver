@@ -16,6 +16,8 @@ export type CommandDispatcherDeps = {
   /** Last known volume, used as the base for relative volume payloads. */
   getLastVolume: () => number | null;
   setLastVolume: (value: number) => void;
+  /** The zone's configured maximum volume. */
+  getMaxVolume: () => number;
   /** Optimistic state patch — Loxone slider should not wait for the echo event. */
   emitPatch: (patch: Partial<ZoneState>) => void;
 };
@@ -84,7 +86,7 @@ export class MaCommandDispatcher {
     const playerId = getPlayerId();
     if (!api || !playerId) return;
     const target = getEffectivePlayerId() ?? playerId;
-    const value = clampVolume(level);
+    const value = Math.min(clampVolume(level), this.deps.getMaxVolume());
     try {
       await api.playerCommand(target, 'volume_set', { volume_level: value });
       setLastVolume(value);

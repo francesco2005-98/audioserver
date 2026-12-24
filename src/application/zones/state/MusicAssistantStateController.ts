@@ -4,6 +4,7 @@ import type { ZoneState } from '@/domain/zones/zoneState';
 import type { ZoneStateController } from '@/application/zones/state/StateController';
 import type { ConfigPort } from '@/ports/ConfigPort';
 import type { QueueItem } from '@/ports/types/queueTypes';
+import { getZoneMaxVolume } from '@/application/zones/helpers/stateHelpers';
 import { MusicAssistantApi } from '@/shared/musicassistant/musicAssistantApi';
 import {
   containsMember,
@@ -49,6 +50,7 @@ export class MusicAssistantStateController implements ZoneStateController {
 
   private lastQueueSignature = '';
   private queueRefreshPending = false;
+  private queueRefreshRequested = false;
   private providerPrefix = 'spotify@nouser';
 
   private api: MusicAssistantApi | null = null;
@@ -89,6 +91,7 @@ export class MusicAssistantStateController implements ZoneStateController {
       setLastVolume: (v) => {
         this.lastVolume = v;
       },
+      getMaxVolume: () => getZoneMaxVolume(this.zone),
       emitPatch: (patch) => this.onStatePatch(this.zone.id, patch),
     });
   }
@@ -116,6 +119,12 @@ export class MusicAssistantStateController implements ZoneStateController {
       });
     }
 
+    // stop() can come in while the bridge is still connecting -- every config push replaces the
+    // controllers -- and it has released the api by then.
+    if (this.api !== resolved.api) {
+      return;
+    }
+
     // Subscribe with wildcard object id and filter inside the handler. This is
     // robust against MA emitting events whose `object_id` doesn't equal the
     // exact `player_id` (e.g. namespaced ids).
@@ -133,6 +142,9 @@ export class MusicAssistantStateController implements ZoneStateController {
     );
 
     await this.fetchInitialSnapshot();
+    if (this.api !== resolved.api) {
+      return;
+    }
     this.startTicker();
     this.startHeartbeat();
     this.emitFullSnapshot();
@@ -280,10 +292,12 @@ export class MusicAssistantStateController implements ZoneStateController {
   /**
    * Pull the queue's items list from MA and mirror it into the Loxone zone
    * queue. Called on QUEUE_UPDATED / QUEUE_ITEMS_UPDATED. Throttled with a
-   * `queueRefreshPending` flag so a flurry of MA events causes one fetch.
+   * `queueRefreshPending` flag so a flurry of MA events causes one fetch, plus
+   * one more afterwards when something changed while that one was under way.
    */
   private async refreshQueueItems(): Promise<void> {
-    if (!this.api) {
+    const api = this.api;
+    if (!api) {
       this.log.debug('queue mirror skipped: no api', { zoneId: this.zone.id });
       return;
     }
@@ -292,7 +306,10 @@ export class MusicAssistantStateController implements ZoneStateController {
       this.log.debug('queue mirror skipped: no callback', { zoneId: this.zone.id });
       return;
     }
-    if (this.queueRefreshPending) return;
+    if (this.queueRefreshPending) {
+      this.queueRefreshRequested = true;
+      return;
+    }
     const queueId = this.queueId;
     if (!queueId) {
       this.log.debug('queue mirror skipped: no queue_id known yet', { zoneId: this.zone.id });
@@ -300,14 +317,16 @@ export class MusicAssistantStateController implements ZoneStateController {
     }
     this.queueRefreshPending = true;
     try {
-      const items = await this.api.getQueueItems(queueId, 0, 200);
+      const items = await api.getQueueItems(queueId, 0, 200);
+      if (this.api !== api) return;
       const currentIndex = pickNumber(this.queueData?.current_index) ?? 0;
       const mapped = mapMaItemsToQueue(items, this.providerPrefix, this.zone.name);
       if (mapped.length === 0) {
+        this.lastQueueSignature = '';
         onQueueMirror(this.zone.id, [], 0);
         return;
       }
-      const signature = `${queueId}|${mapped.length}|${currentIndex}|${mapped[0]?.audiopath ?? ''}|${mapped[mapped.length - 1]?.audiopath ?? ''}`;
+      const signature = `${queueId}|${currentIndex}|${mapped.map((item) => item.audiopath).join('|')}`;
       if (signature === this.lastQueueSignature) return;
       this.lastQueueSignature = signature;
       this.log.info('MA queue mirror push', {
@@ -325,6 +344,12 @@ export class MusicAssistantStateController implements ZoneStateController {
       });
     } finally {
       this.queueRefreshPending = false;
+      if (this.queueRefreshRequested) {
+        this.queueRefreshRequested = false;
+        if (this.api === api) {
+          void this.refreshQueueItems();
+        }
+      }
     }
   }
 

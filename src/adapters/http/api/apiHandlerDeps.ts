@@ -21,6 +21,7 @@ import type { RecentsManager } from '@/application/zones/recents/recentsManager'
 import type { FavoritesManager } from '@/application/zones/favorites/favoritesManager';
 import type { GroupManagerReadPort, GroupManagerWritePort } from '@/application/groups/groupManager';
 import type { ContentManager } from '@/adapters/content/contentManager';
+import type { SceneStore } from '@/application/scenes/sceneStore';
 import type { AlertsPort } from '@/ports/AlertsPort';
 import type { LineInActivationService } from '@/application/inputs/lineInActivationService';
 import type { AudioManager } from '@/application/playback/audioManager';
@@ -116,6 +117,8 @@ export type ApiSurfaceDeps = {
   /** Plays announcements into zones; see ApiHandlerDeps.playAlert. */
   alerts: AlertsPort;
   apiEventHub: ApiEventHub;
+  /** The scenes saved on this server. */
+  sceneStore: SceneStore;
   /** Resolves which device a zone's output plays to; see ApiOutput.device. */
   resolveOutputDevice: (zoneId: number) => ApiOutput['device'] | undefined;
   /** Resolves a zone's volume cap, power-on level and step. */
@@ -156,6 +159,7 @@ export function createApiHandlerDeps(
 ): ApiHandlerDeps {
   return {
     eventHub: deps.apiEventHub,
+    scenes: deps.sceneStore,
     getAllZoneStates: () => deps.zoneManager.getAllZoneStates(),
     getZoneState: (zoneId) => deps.zoneManager.getZoneState(zoneId),
     handleCommand: (zoneId, command, payload) =>

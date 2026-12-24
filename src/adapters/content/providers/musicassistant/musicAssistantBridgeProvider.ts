@@ -1,6 +1,8 @@
 import type { ContentFolder, ContentFolderItem, ContentServiceAccount, PlaylistEntry } from '@/ports/ContentTypes';
 import { SpotifyAccountProvider, type SpotifyAccountState, type SpotifyAccountProviderOptions } from '@/adapters/content/providers/spotify/spotifyAccountProvider';
 import { MusicAssistantApi } from '@/shared/musicassistant/musicAssistantApi';
+import { slicedPage } from '@/adapters/content/folderPage';
+import { stripAccountSlug } from '@/adapters/content/utils/folderIdPrefix';
 import { createLogger } from '@/shared/logging/logger';
 import { bestEffort } from '@/shared/bestEffort';
 import { resizeCoverUrl, COVER_ART_BROWSE_SIZE } from '@/shared/coverArt';
@@ -11,6 +13,9 @@ const enum FileType {
   File = 2,
   PlaylistBrowsable = 7,
 }
+
+/** The leading segments a folder id may open with; anything else is an account slug. */
+const FOLDER_KINDS = ['track', 'playlist', 'album', 'artist', 'radio', 'recommendation'] as const;
 
 interface MusicAssistantBridgeOptions {
   providerId: string;
@@ -91,7 +96,7 @@ export class MusicAssistantBridgeProvider extends SpotifyAccountProvider {
 
   public override async getPlaylists(offset: number, limit: number): Promise<PlaylistEntry[]> {
     const res = await this.api.getLibraryPlaylists(limit, offset);
-    return (res.items || []).map((pl: any) => {
+    return (res?.items || []).map((pl: any) => {
       const id = this.extractMaId(pl);
       const uri = this.makeMaUri('playlist', id);
       return {
@@ -109,7 +114,7 @@ export class MusicAssistantBridgeProvider extends SpotifyAccountProvider {
 
     switch (normalized) {
       case 'root':
-        return this.buildMaRootFolder(offset);
+        return this.buildMaRootFolder(offset, limit || 50);
       case 'playlists':
         return this.buildMaFolder(
           'playlists',
@@ -147,43 +152,39 @@ export class MusicAssistantBridgeProvider extends SpotifyAccountProvider {
         const items = (recs || [])
           .map((rec: any) => this.mapMaRecommendationGroup(rec))
           .filter(Boolean) as ContentFolderItem[];
-        return {
-          id: 'recommendations',
-          name: 'Recommendations',
-          service: this.providerType,
-          start: offset,
-          totalitems: items.length,
+        return slicedPage(
+          { id: 'recommendations', name: 'Recommendations', service: this.providerType, start: offset },
           items,
-        };
+          limit || 50,
+        );
       }
       default:
         break;
     }
 
     if (typeof normalized === 'object') {
+      const pageSize = limit || 50;
+      // The answer may be the whole list or just the stretch asked for. Reading from the top
+      // to one row past this page and cutting it here is right for both, and that extra row
+      // is what says there is more.
+      const wanted = offset + pageSize + 1;
       if (normalized.type === 'recommendation') {
         return this.buildRecommendationFolder(normalized.id, offset, limit || 50);
       }
       if (normalized.type === 'playlistItem') {
         const { provider, id } = this.parseMaUri(normalized.id, 'library');
         const tracks = await this.api.getPlaylistTracks(id, provider);
-        return this.buildMaFolder(normalized.id, 'Playlist', { items: tracks, total: tracks.length }, offset, (t) =>
-          this.mapMaTrack(t),
-        );
+        return this.buildMaTrackPage(normalized.id, 'Playlist', tracks, offset, pageSize);
       }
       if (normalized.type === 'albumItem') {
         const { provider, id } = this.parseMaUri(normalized.id, 'library');
-        const tracks = await this.api.getAlbumTracks(id, provider, offset, limit || 50);
-        return this.buildMaFolder(normalized.id, 'Album', { items: tracks, total: tracks.length }, offset, (t) =>
-          this.mapMaTrack(t),
-        );
+        const tracks = await this.api.getAlbumTracks(id, provider, 0, wanted);
+        return this.buildMaTrackPage(normalized.id, 'Album', tracks, offset, pageSize);
       }
       if (normalized.type === 'artistItem') {
         const { provider, id } = this.parseMaUri(normalized.id, 'library');
-        const tracks = await this.api.getArtistTracks(id, provider, offset, limit || 50);
-        return this.buildMaFolder(normalized.id, 'Artist', { items: tracks, total: tracks.length }, offset, (t) =>
-          this.mapMaTrack(t),
-        );
+        const tracks = await this.api.getArtistTracks(id, provider, 0, wanted);
+        return this.buildMaTrackPage(normalized.id, 'Artist', tracks, offset, pageSize);
       }
     }
 
@@ -247,7 +248,7 @@ export class MusicAssistantBridgeProvider extends SpotifyAccountProvider {
   /* Mapping helpers                                                        */
   /* ---------------------------------------------------------------------- */
 
-  private async buildMaRootFolder(offset: number): Promise<ContentFolder> {
+  private async buildMaRootFolder(offset: number, limit: number): Promise<ContentFolder> {
     this.recommendationAliases = new Map<string, string>();
     // Best-effort recommendations; failures should not block the view.
     const recommendations = await bestEffort(() => this.api.getRecommendations(), {
@@ -271,29 +272,28 @@ export class MusicAssistantBridgeProvider extends SpotifyAccountProvider {
       }
     }
 
-    return {
-      id: 'root',
-      name: this.displayLabel,
-      service: this.providerType,
-      start: offset,
-      totalitems: 4 + picked.length,
-      items: [
+    return slicedPage(
+      { id: 'root', name: this.displayLabel, service: this.providerType, start: offset },
+      [
         this.folderLinkMa('playlists', 'Playlists'),
         this.folderLinkMa('albums', 'Albums'),
         this.folderLinkMa('artists', 'Artists'),
         this.folderLinkMa('radios', 'Radio'),
         ...picked,
       ],
-    };
+      limit,
+    );
   }
 
   private buildMaFolder(
     id: string,
     name: string,
-    res: { items: any[]; total: number },
+    res: { items: any[]; total: number } | null,
     offset: number,
     mapper: (item: any) => ContentFolderItem,
-  ): ContentFolder {
+  ): ContentFolder | null {
+    // Unreadable is not empty: an empty folder would be cached over the last good listing.
+    if (!res) return null;
     const items = (res.items || []).map(mapper).filter(Boolean) as ContentFolderItem[];
     return {
       id,
@@ -303,6 +303,22 @@ export class MusicAssistantBridgeProvider extends SpotifyAccountProvider {
       totalitems: typeof res.total === 'number' ? res.total : items.length,
       items,
     };
+  }
+
+  private buildMaTrackPage(
+    id: string,
+    name: string,
+    tracks: any[] | null,
+    offset: number,
+    limit: number,
+  ): ContentFolder | null {
+    return this.buildMaFolder(
+      id,
+      name,
+      tracks && { items: tracks.slice(offset, offset + limit), total: tracks.length },
+      offset,
+      (track) => this.mapMaTrack(track),
+    );
   }
 
   private folderLinkMa(id: string, name: string): ContentFolderItem {
@@ -452,13 +468,18 @@ export class MusicAssistantBridgeProvider extends SpotifyAccountProvider {
 
   private normalizeMaFolderId(folderId: string): FolderKind {
     const raw = folderId || 'root';
-    const strippedRaw = raw
-      .replace(/^spotify@[^:]+:/i, '')
-      .replace(/^spotify[:/]/i, '')
-      .replace(/^musicassistant[:/]/i, '')
-      .replace(/^spotify\/[^/]+\//i, '')
-      .replace(/^musicassistant\/[^/]+\//i, '');
-    const key = (strippedRaw.split('/').pop() ?? strippedRaw).trim();
+    const strippedRaw = stripAccountSlug(
+      raw
+        .replace(/^spotify@[^:]+:/i, '')
+        .replace(/^spotify[:/]/i, '')
+        .replace(/^musicassistant[:/]/i, '')
+        .replace(/^spotify\/[^/]+\//i, '')
+        .replace(/^musicassistant\/[^/]+\//i, ''),
+      FOLDER_KINDS,
+    );
+    // An item id is base64 and may hold a '/' of its own; only untyped ids are paths.
+    const typed = /^(playlist|album|artist|recommendation):/i.test(strippedRaw);
+    const key = (typed ? strippedRaw : (strippedRaw.split('/').pop() ?? strippedRaw)).trim();
     const lower = key.toLowerCase();
 
     if (lower === 'root' || lower === 'start') return 'root';

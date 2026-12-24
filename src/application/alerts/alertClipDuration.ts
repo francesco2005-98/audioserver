@@ -161,6 +161,7 @@ function decodeDurationSeconds(absPath: string): Promise<number | undefined> {
       });
       finish(undefined);
     });
-    proc.on('exit', () => finish(lastSeconds));
+    // Not `exit`: that one can overtake the last stderr line, which is the one with the total.
+    proc.on('close', () => finish(lastSeconds));
   });
 }

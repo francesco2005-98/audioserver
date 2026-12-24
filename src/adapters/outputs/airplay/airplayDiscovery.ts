@@ -6,7 +6,12 @@ import { createLogger } from '@/shared/logging/logger';
 const log = createLogger('Transport', 'AirPlayDiscovery');
 
 export async function discoverAirplayDevices(timeoutMs = 5000): Promise<AirplayDeviceDescriptor[]> {
-  const bonjour = new Bonjour();
+  const bonjour = new Bonjour({}, (error: unknown) => {
+    // Without a callback the library throws a failed answer from inside a socket callback.
+    log.debug('mdns response failed', {
+      message: error instanceof Error ? error.message : String(error),
+    });
+  });
   const services = new Map<string, AirplayDeviceDescriptor>();
   const browsers: Array<ReturnType<Bonjour['find']>> = [];
 
@@ -26,8 +31,10 @@ export async function discoverAirplayDevices(timeoutMs = 5000): Promise<AirplayD
   };
 
   return new Promise<AirplayDeviceDescriptor[]>((resolve) => {
+    // Declared before finish(), which runs without a timer when browsing cannot start at all.
+    let timer: NodeJS.Timeout | null = null;
     const finish = (): void => {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       close();
       const entries = Array.from(services.values());
       entries.sort((a, b) => a.name.localeCompare(b.name));
@@ -95,7 +102,7 @@ export async function discoverAirplayDevices(timeoutMs = 5000): Promise<AirplayD
       return;
     }
 
-    const timer = setTimeout(finish, Math.max(2000, timeoutMs));
+    timer = setTimeout(finish, Math.max(2000, timeoutMs));
   });
 }
 

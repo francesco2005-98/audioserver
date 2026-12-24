@@ -5,7 +5,7 @@
   "buildNotice": {
     "release": "Initial Release v1.0.0",
     "title": "Kein Release.",
-    "message": "Dieser Build dient zum Testen einer bestimmten Korrektur oder Funktion. Nutzen Sie ihn nicht auf einem System, auf das Sie angewiesen sind — installieren Sie stattdessen ein Release."
+    "message": "Dieser Build dient zum Testen einer bestimmten Korrektur oder Funktion. Nutze ihn nicht auf einem System, auf das du angewiesen bist — installiere stattdessen ein Release."
   },
   "confirm": {
     "eyebrow": "Bestätigen",
@@ -35,7 +35,7 @@
       "desc": "Deine Streaming-Konten — Spotify, Apple Music, Tidal, Deezer, SoundCloud, YouTube Music, Music Assistant. Alle verfügbar für den Player, den Medienserver (DLNA) und Subsonic; wenn die Loxone-Rolle aktiv ist, wird jedes zusätzlich als Spotify-kompatible Quelle angeboten.",
       "addService": "+ Dienst hinzufügen",
       "activeTitle": "Aktive Dienste",
-      "activeDesc": "Jedes eingerichtete Streaming-Konto. Ihre Spotify-Konten stehen zusammen, weil sie sich alle über die eine verbundene Spotify-App anmelden.",
+      "activeDesc": "Jedes eingerichtete Streaming-Konto. Deine Spotify-Konten stehen zusammen, weil sie sich alle über die eine verbundene Spotify-App anmelden.",
       "emptyTitle": "Noch keine Streaming-Dienste",
       "emptySub": "Füge Spotify, Apple Music, Tidal, Deezer, SoundCloud, YouTube Music oder Music Assistant hinzu.",
       "summary": {
@@ -75,10 +75,10 @@
     },
     "radio": {
       "title": "Radio",
-      "desc": "Radio kommt von den Anbietern, die Sie hier verbinden. TuneIn zeigt die Favoriten Ihres Kontos; Radio Paradise und SomaFM bringen eigene Kanäle mit. Jeden Stream, der dort fehlt, fügen Sie selbst hinzu.",
+      "desc": "Radio kommt von den Anbietern, die du hier verbindest. TuneIn zeigt die Favoriten deines Kontos; Radio Paradise und SomaFM bringen eigene Kanäle mit. Jeden Stream, der dort fehlt, fügst du selbst hinzu.",
       "providers": {
         "title": "Radio-Provider",
-        "desc": "Radioanbieter genauso einbinden wie Streamingdienste. TuneIn zeigt Ihre Favoriten; Radio Paradise und SomaFM liefern kuratierte, hörerfinanzierte Kanäle.",
+        "desc": "Radioanbieter genauso einbinden wie Streamingdienste. TuneIn zeigt deine Favoriten; Radio Paradise und SomaFM liefern kuratierte, hörerfinanzierte Kanäle.",
         "add": "+ Radio-Provider hinzufügen",
         "radioBadge": "Radio",
         "pickerEyebrow": "Neuer Radio-Provider",
@@ -98,7 +98,8 @@
         "somafm": "SomaFM",
         "on": "an",
         "off": "aus",
-        "active": "{{count}} Quellen aktiv"
+        "active": "{{count}} Quellen aktiv",
+        "active_one": "{{count}} Quelle aktiv"
       },
       "tunein": {
         "title": "TuneIn",
@@ -111,9 +112,9 @@
         "presetsFound_other": "{{count}} Presets gefunden",
         "check": "Prüfen",
         "checking": "Wird geprüft …",
-        "checkHint": "Prüfen Sie diesen Benutzernamen, um seine Sender zu sehen.",
+        "checkHint": "Prüfe diesen Benutzernamen, um seine Sender zu sehen.",
         "presetsTitle": "Sender dieses Kontos",
-        "presetsNote": "Diese stammen aus Ihrem TuneIn-Konto. Hinzufügen oder umsortieren können Sie sie in der TuneIn-App oder auf tunein.com — danach hier erneut prüfen.",
+        "presetsNote": "Diese stammen aus deinem TuneIn-Konto. Hinzufügen oder umsortieren kannst du sie in der TuneIn-App oder auf tunein.com — danach hier erneut prüfen.",
         "kbps": "{{count}} kbps"
       },
       "radioParadise": {
@@ -143,15 +144,15 @@
           "placeholder": "z. B. BBC Radio 1, Groove Salad, NPO Radio 2",
           "search": "Suchen",
           "searching": "Wird gesucht …",
-          "help": "Durchsucht ein öffentliches Senderverzeichnis, das Hörer selbst pflegen. Wählen Sie einen Sender aus, um die Felder unten zu füllen — ändern können Sie danach alles, oder Sie tragen die Stream-Adresse gleich selbst ein.",
+          "help": "Durchsucht ein öffentliches Senderverzeichnis, das Hörer selbst pflegen. Wähle einen Sender aus, um die Felder unten zu füllen — ändern kannst du danach alles, oder du trägst die Stream-Adresse gleich selbst ein.",
           "use": "Übernehmen",
           "listen": "Anhören",
           "stop": "Stopp",
           "opening": "Wird geöffnet …",
           "votes_one": "{{count}} Stimme",
           "votes_other": "{{count, number}} Stimmen",
-          "none": "Keine Sender für „{{query}}“ gefunden. Versuchen Sie einen kürzeren Namen, oder tragen Sie die Stream-Adresse selbst ein.",
-          "unreachable": "Das Senderverzeichnis war nicht erreichbar. Sie können den Sender weiterhin über seine Stream-Adresse hinzufügen.",
+          "none": "Keine Sender für „{{query}}“ gefunden. Versuche einen kürzeren Namen, oder trage die Stream-Adresse selbst ein.",
+          "unreachable": "Das Senderverzeichnis war nicht erreichbar. Du kannst den Sender weiterhin über seine Stream-Adresse hinzufügen.",
           "previewFailed": "Dieser Sender ließ sich nicht abspielen. Möglicherweise sendet er nicht mehr, oder seine Adresse hat sich geändert."
         },
         "form": {
@@ -167,6 +168,13 @@
           "streamPlaceholder": "https://example.com/stream.mp3",
           "coverLabel": "URL für Coverbild",
           "coverPlaceholder": "https://example.com/logo.jpg"
+        },
+        "feedback": {
+          "loadFailed": "Eigene Streams konnten nicht geladen werden",
+          "added": "Sender hinzugefügt",
+          "addFailed": "Stream konnte nicht hinzugefügt werden",
+          "removed": "Sender entfernt",
+          "removeFailed": "Stream konnte nicht entfernt werden"
         }
       },
       "validation": {
@@ -197,7 +205,8 @@
         "indexed": "indiziert",
         "empty": "leer",
         "notScanned": "nicht gescannt",
-        "sources": "{{count}} Quellen · {{tracks}} Titel insgesamt"
+        "sources": "{{count}} Quellen · {{tracks}} Titel insgesamt",
+        "sources_one": "{{count}} Quelle · {{tracks}} Titel insgesamt"
       },
       "local": {
         "title": "Lokale Bibliothek",
@@ -340,7 +349,8 @@
         "pageOf": "Seite {{page}} von {{pages}}",
         "title": "Durchsuchen und verwalten",
         "desc": "Alles, was auf diesem Server indexiert ist. Wähle Einträge aus, um sie vom Datenträger zu entfernen.",
-        "emptyShare": "Auf dieser Freigabe ist noch nichts indexiert. Starte einen Scan, um die Audiodateien zu erfassen."
+        "emptyShare": "Auf dieser Freigabe ist noch nichts indexiert. Starte einen Scan, um die Audiodateien zu erfassen.",
+        "confirmMessage_one": "{{scope}} ({{count}} Titel) wird endgültig aus dem Musikordner dieses Servers gelöscht. Das lässt sich nicht rückgängig machen."
       },
       "sources": {
         "aria": "Musikquelle",
@@ -464,7 +474,8 @@
         "redirectUri": "Weiterleitungs-URI",
         "enableApis": "APIs aktivieren",
         "apisValue": "Web API",
-        "copy": "Kopieren"
+        "copy": "Kopieren",
+        "httpsHint": "Spotify akzeptiert für eine Adresse im Heimnetz nur https. Trage die Weiterleitungs-URI genau so mit https ein. Beim Anmelden zeigt der Browser danach einmal eine Zertifikatswarnung für diesen Server: „Erweitert“ und „Weiter zu …“ wählen, dann geht es automatisch zurück."
       },
       "pasteLabel": "Client-ID hier einfügen",
       "pastePlaceholder": "32-stellige Client-ID",
@@ -493,11 +504,15 @@
       },
       "clientIdLink": "Dashboard öffnen →",
       "playback": {
-        "ready": "Kann durchsuchen und in deinen Räumen abspielen.",
+        "ready": "Kann durchsuchen und in deinen Räumen abspielen. In der Spotify-App steht der Raum, der gerade spielt, als „Audioserver — Raumname“ im Lautsprecher-Menü, nicht unter Einstellungen → Geräte.",
         "browseOnly": "Kann durchsuchen, aber noch nicht abspielen — einmal aus deiner Spotify-App anmelden.",
-        "waiting": "Wartet — öffne Spotify auf deinem Handy und wähle „{{device}}“ aus der Geräteliste.",
+        "waiting": "Wartet — starte in der Spotify-App ein Lied und öffne unten die Geräteliste über das Lautsprecher-Symbol. Wähle „{{device}}“. Unter Einstellungen → Geräte steht es erst, nachdem es dort einmal verbunden wurde. Das Handy muss im selben Netz sein, und der Eintrag ist nur sichtbar, solange hier „Wartet“ steht.",
         "thisServer": "dieser Server",
-        "notPicked": "Niemand hat es rechtzeitig ausgewählt. Versuche es erneut und wähle es in der Geräteliste in Spotify.",
+        "notPicked": "Niemand hat es rechtzeitig ausgewählt. Starte ein Lied, tippe auf das Lautsprecher-Symbol und wähle es dort — nicht unter Einstellungen → Geräte.",
+        "announcedOn": "Angekündigt im Netz unter {{addresses}}. Das Handy muss eine Adresse im selben Bereich haben, also dieselben ersten drei Zahlen. Ein anderes WLAN, ein Gast-WLAN oder ein eigenes VLAN sieht den Eintrag nicht.",
+        "noLanAddress": "Der Server hat keine Adresse im lokalen Netz, nur interne Docker-Adressen. Dann läuft der Container nicht im Host-Netzwerk, und kein Handy kann ihn finden.",
+        "discoveryBusy": "Das Gerät kann nicht erscheinen: die Suche im Netz (Port 5353) ist auf diesem Rechner schon belegt, meist durch Avahi oder einen zweiten Spotify-Player.",
+        "virtualNetworks": "Dieser Rechner hat zusätzliche Docker-Netze, und der Adressfilter ist hier nicht installiert. Soloist meldet dann oft eine interne Adresse, und das Handy sieht den Eintrag nicht. Das Handy muss im selben Netz hängen wie die Adresse in der Adresszeile.",
         "wrongAccount": "Als {{user}} angemeldet — das ist ein anderes Spotify-Konto. Melde dich mit dem richtigen an.",
         "needsKey": "Es kann noch nichts abgespielt werden: der Player hat keinen Soloist-Key — oben eintragen.",
         "needsProgram": "Es kann noch nichts abgespielt werden: das Soloist-Programm fehlt — oben installieren.",
@@ -662,7 +677,7 @@
         "callout2End": " und wechselt zum Titelnamen, sobald die Wiedergabe beginnt. Folgewiedergaben werden eine Stunde lang aus dem Cache bedient.",
         "apiTitle": "YouTube Data API v3-Schlüssel",
         "optional": "(optional)",
-        "apiDesc": "Verbessert Suchergebnisse und Trend-Charts. Ohne Schlüssel funktioniert die Suche weiterhin über yt-dlp. Kostenloser Schlüssel im <1>Google Cloud Console</1> → \"YouTube Data API v3\" aktivieren → API-Schlüssel erstellen."
+        "apiDesc": "Verbessert Suchergebnisse und Trend-Charts. Ohne Schlüssel funktioniert die Suche weiterhin über yt-dlp. Kostenloser Schlüssel in der <1>Google Cloud Console</1> → \"YouTube Data API v3\" aktivieren → API-Schlüssel erstellen."
       },
       "deezer": {
         "desc": "Deezer funktioniert ohne Zugangsdaten für öffentliche Katalogdaten. Ein ARL-Cookie nur ergänzen, wenn private Playlists oder Empfehlungen benötigt werden.",
@@ -857,7 +872,30 @@
     "signIn": "Anmelden",
     "signingIn": "Anmelden",
     "remember": "30 Tage merken",
-    "needHelp": "Brauchst du Hilfe?"
+    "needHelp": "Brauchst du Hilfe?",
+    "errors": {
+      "pairingFirst": "Die Anmeldung ist erst nach abgeschlossener Kopplung möglich.",
+      "notConfigured": "Der Miniserver ist noch nicht konfiguriert.",
+      "miniserverChanged": "Der Miniserver hat eine neue, noch nicht bestätigte Adresse. Melde dich mit einem Konto dieses Servers an und bestätige sie unter Zonen.",
+      "tooManyAttempts": "Zu viele Fehlversuche. Versuche es in {{seconds}} Sekunden erneut.",
+      "invalidCredentials": "Benutzername oder Passwort ist falsch.",
+      "notAdmin": "Dieser Benutzer ist kein Administrator.",
+      "unreachable": "Der Miniserver ist gerade nicht erreichbar. Prüfe das Netzwerk und ob er läuft.",
+      "unreachableAt": "Der Miniserver unter {{host}} ist nicht erreichbar. Prüfe das Netzwerk und ob er läuft.",
+      "unexpectedData": "Der Miniserver hat mit unerwarteten Anmeldedaten geantwortet.",
+      "protocol": "Fehler bei der Anmeldung: {{message}}",
+      "enterBoth": "Gib Benutzername und Passwort ein.",
+      "signInFirst": "Bitte melde dich an, um fortzufahren.",
+      "failed": "Die Anmeldung ist gerade nicht möglich.",
+      "enterUsername": "Gib einen Benutzernamen ein.",
+      "enterPassword": "Gib ein Passwort ein.",
+      "badSession": "Angemeldet, aber die Sitzungsantwort des Servers war ungültig.",
+      "badSetup": "Das Konto wurde angelegt, aber die Antwort des Servers war ungültig.",
+      "alreadySetUp": "Es gibt bereits ein Administratorkonto. Lade die Seite neu, um dich anzumelden.",
+      "invalidUsername": "Ein Benutzername darf aus bis zu 64 Buchstaben, Ziffern, Punkten, Binde- und Unterstrichen bestehen.",
+      "invalidPassword": "Dieses Passwort kann nicht verwendet werden. Möglicherweise ist es zu lang."
+    },
+    "reauth": "Bitte melde dich erneut an. Der Server wurde neu gestartet oder deine Sitzung ist abgelaufen."
   },
   "logs": {
     "eyebrow": "Systemprotokoll",
@@ -986,6 +1024,12 @@
       "rowMode": "Modus",
       "rowSerial": "Seriennummer",
       "rowHost": "Host",
+      "rowTimezone": "Zeitzone",
+      "timezoneSave": "Zeitzone übernehmen",
+      "timezoneSaving": "Wird übernommen…",
+      "timezoneHint": "Gilt für Log-Zeiten und alles, was die Uhrzeit des Servers braucht.",
+      "timezoneHintLoxone": "Der Miniserver überträgt seine Zeitzone bei jeder Verbindung und überschreibt einen Wert von hier.",
+      "timezoneFailedTitle": "Zeitzone konnte nicht gesetzt werden",
       "statusStandalone": "Eigenständig",
       "statusLoxone": "Loxone-integriert",
       "copy": "Diagnose kopieren",
@@ -1105,7 +1149,21 @@
       "uploading": "Wird hochgeladen…",
       "drop": "MP3 hier ablegen",
       "dropHint": "oder zum Hochladen klicken",
-      "revert": "Original wiederherstellen"
+      "revert": "Original wiederherstellen",
+      "names": {
+        "alarm": "Alarm",
+        "firealarm": "Feueralarm",
+        "bell": "Klingel",
+        "buzzer": "Summer",
+        "wecker": "Wecker",
+        "clock": "Uhr"
+      },
+      "play": "{{name}} abspielen",
+      "pause": "{{name}} anhalten",
+      "position": "Wiedergabeposition von {{name}}",
+      "updated": "Alarmton ersetzt",
+      "restored": "Originaler Alarmton wiederhergestellt",
+      "retry": "Erneut versuchen"
     },
     "updates": {
       "eyebrow": "Status",
@@ -1150,7 +1208,7 @@
       "reload": "Neu laden",
       "update": "Aktualisieren",
       "updating": "Aktualisieren…",
-      "preBadgeTitle": "Du nutzt eine Vorabversion. \"Neueste\" bezeichnet die neueste stabile GitHub-Release.",
+      "preBadgeTitle": "Du nutzt eine Vorabversion. \"Neueste\" bezeichnet das neueste stabile GitHub-Release.",
       "coreUpgradeDocker": "Upgrade per Pull des neuesten Docker-Images.",
       "coreUpgradeStandalone": "Upgrade per Git-Pull und Dienstneustart.",
       "coreUpdateAuto": "Lädt das Update herunter, wendet es an und startet danach automatisch neu.",
@@ -1176,16 +1234,10 @@
       "serverRestartManualMessage": "Der neue Code ist installiert. Starte den AudioServer-Dienst neu, um ihn zu laden.",
       "serverUpdateFailedTitle": "Server-Update fehlgeschlagen",
       "serverUpdateFailedMessage": "Server konnte nicht aktualisiert werden",
-      "componentUpdateConfirm": "Komponente aktualisieren?",
-      "componentUpdateMessage": "{{name}} auf v{{version}} aktualisieren? Führt npm install auf dem AudioServer aus.",
-      "componentUpdatedTitle": "Komponente aktualisiert",
-      "componentUpdatedMessage": "{{name}} ist jetzt {{version}}. Bei Bedarf Dienste neu starten.",
-      "componentUpdateFailedTitle": "Komponenten-Update fehlgeschlagen",
-      "componentUpdateFailedDefault": "{{name}} konnte nicht aktualisiert werden",
       "needsCore": "Benötigt Server {{version}}",
-      "needsCoreTitle": "Eine neuere Version ist verfügbar, läuft aber erst ab Server {{version}}. Aktualisieren Sie zuerst den Server-Core und kommen Sie dann hierher zurück.",
-      "consoleTooOld": "Dieser Server passt am besten zu Admin UI {{version}} oder neuer. Aktualisieren Sie, um alles nutzen zu können.",
-      "playerTooOld": "Dieser Server passt am besten zu Player {{version}} oder neuer. Aktualisieren Sie, um alles nutzen zu können.",
+      "needsCoreTitle": "Eine neuere Version ist verfügbar, läuft aber erst ab Server {{version}}. Aktualisiere zuerst den Server-Kern und komm dann hierher zurück.",
+      "consoleTooOld": "Dieser Server passt am besten zu Admin UI {{version}} oder neuer. Aktualisiere, um alles nutzen zu können.",
+      "playerTooOld": "Dieser Server passt am besten zu Player {{version}} oder neuer. Aktualisiere, um alles nutzen zu können.",
       "bundleAheadOfCore": "Gebaut für Server {{version}} oder neuer — Teile funktionieren möglicherweise erst nach einem Update des Server-Cores."
     },
     "actions": {
@@ -1236,8 +1288,8 @@
       "desc": "Dienst neu starten, Konfiguration sichern oder von vorne beginnen.",
       "restartLabel": "Neustart",
       "restartDesc": "Initialisiert die Audio-Engine neu. Laufende Streams brechen für einige Sekunden ab.",
-      "backupLabel": "Sichern & wiederherstellen",
-      "backupDesc": "Die komplette Konfiguration als JSON herunterladen oder eine exportierte Datei einspielen.",
+      "backupLabel": "Nur Konfiguration",
+      "backupDesc": "Zonen und Einstellungen als lesbares JSON herunterladen oder eine exportierte Datei einspielen.",
       "clearLabel": "Konfiguration löschen",
       "clearDesc": "Löscht Zonen, Eingänge und Content-Einstellungen. Das lässt sich nicht rückgängig machen.",
       "clearDescLoxone": "Löscht alles inklusive Miniserver-Kopplung. Das lässt sich nicht rückgängig machen.",
@@ -1259,6 +1311,21 @@
       "desc": "Diesen Server vom Miniserver trennen.",
       "rowDesc": "Entfernt die Kopplung und die übertragene Konfiguration. Zum Wiederherstellen erneut aus Loxone Config koppeln.",
       "rowLabel": "Kopplung & Konfiguration löschen"
+    },
+    "backup": {
+      "label": "Komplett-Backup",
+      "desc": "Alles für einen Umzug oder Neuanfang in einer Datei: Konfiguration, Benutzer, Favoriten, Verlauf, eigene Sender, Szenen, Wiedergabelisten, Netzwerkfreigaben und eigene Alarmtöne. Musikdateien und Soloist-Anmeldungen sind nicht enthalten.",
+      "warning": "Die Datei enthält Passwörter und Zugangsdaten. Bewahre sie sicher auf und gib sie nicht weiter.",
+      "create": "Backup erstellen",
+      "creating": "Wird erstellt…",
+      "restore": "Backup einspielen",
+      "restoring": "Wird eingespielt…",
+      "createFailedTitle": "Backup fehlgeschlagen",
+      "restoreFailedTitle": "Backup nicht eingespielt",
+      "restoreConfirmTitle": "Backup einspielen?",
+      "restoreConfirmMessage": "{{name}} ersetzt alle Einstellungen dieses Servers. Er startet dabei neu, die Musik stoppt kurz, und du meldest dich danach mit einem Konto aus dem Backup an. Der jetzige Stand bleibt als data/before-restore.json.gz auf dem Server.",
+      "restoreConfirmOk": "Einspielen",
+      "notBack": "Das Backup wurde angenommen, aber der Server hat sich nach dem Neustart noch nicht gemeldet. Lade die Seite in ein paar Minuten neu."
     }
   },
   "shell": {
@@ -1278,10 +1345,17 @@
       "servers": "Audioserver",
       "serverCurrent": "aktuell",
       "signOut": "Abmelden"
-    }
+    },
+    "accountMenu": "Kontomenü",
+    "notSignedIn": "Nicht angemeldet"
   },
   "tabs": {
-    "ariaLabel": "Admin-Navigation"
+    "ariaLabel": "Admin-Navigation",
+    "setup": "Einrichtung",
+    "content": "Inhalte",
+    "access": "Zugang",
+    "zones": "Zonen",
+    "logs": "Protokoll"
   },
   "zones": {
     "eyebrow": "Zonen",
@@ -1293,7 +1367,7 @@
       "active": "Aktiv",
       "none": {
         "label": "Deaktiviert",
-        "desc": "Keine Zonen. Dieser Server teilt deine Musik nur über Access mit anderen Apps."
+        "desc": "Keine Zonen. Dieser Server teilt deine Musik nur über „Zugang“ mit anderen Apps."
       },
       "pairing": "Kopplung…",
       "manual": {
@@ -1327,7 +1401,42 @@
       "step1": "Füge den AudioServer in Loxone Config mit Seriennummer und Host von oben hinzu.",
       "step2": "Teile die Stereo-Ausgänge in 4 Zonen und ziehe sie in dein Projekt.",
       "step3": "Übertrage die Änderungen und starte den Miniserver neu, um die Kopplung zu beginnen.",
-      "failedTitle": "Loxone-Verbindung konnte nicht aktualisiert werden"
+      "failedTitle": "Loxone-Verbindung konnte nicht aktualisiert werden",
+      "serialEdit": "Seriennummer in Loxone Config",
+      "serialSave": "Übernehmen",
+      "serialSaving": "Wird übernommen…",
+      "serialHint": "Muss genau der Seriennummer des Audioservers in Loxone Config entsprechen. Kommst du von einer früheren Installation, trage hier deren Seriennummer ein und starte den Miniserver neu.",
+      "serialFailedTitle": "Seriennummer konnte nicht geändert werden",
+      "diag": {
+        "paired": "Gekoppelt. Der Miniserver hat das Projekt übertragen.",
+        "notListening": "Die Loxone-Ports sind nicht offen ({{error}}). Meist belegt ein anderer Audioserver auf demselben Host die Ports, zum Beispiel eine alte Installation, oder der Container läuft nicht im Host-Netzwerk. „Trennen“ und erneut „Verbinden“ versucht es noch einmal.",
+        "unreadable": "Das Projekt kam an, ließ sich aber nicht lesen ({{reason}}).",
+        "otherSerial": "Der Miniserver hat ein Projekt für {{serials}} geschickt, dieser Server hat {{serial}}. Seriennummer oben anpassen und den Miniserver neu starten.",
+        "noPush": "Der Miniserver hat die Konfiguration abgefragt, schickt das Projekt aber nicht. Er hält es für bereits übertragen. In Loxone Config den Audioserver löschen, speichern, mit Seriennummer {{serial}} neu anlegen und erneut speichern.",
+        "handshake": "Der Miniserver hat sich verbunden, die Kopplung aber vor dem Abruf der Konfiguration beendet. Letzter Befehl: {{command}}.",
+        "noConnection": "Der Miniserver hat sich noch nicht gemeldet. In Loxone Config muss als Adresse {{ip}} stehen, und die Ports 7091 und 7095 (TCP) sowie 7070 (UDP) müssen vom Miniserver aus erreichbar sein.",
+        "ports": "Loxone-Ports",
+        "portsOk": "offen ({{ports}})",
+        "portsDown": "nicht offen",
+        "search": "Suche (UDP 7070)",
+        "searchSeen": "{{time}} von {{from}}",
+        "searchReady": "bereit, noch keine Anfrage",
+        "searchDown": "nicht bereit ({{error}})",
+        "connection": "Miniserver verbunden",
+        "connectionSeen": "{{time}} von {{from}}",
+        "getConfig": "Konfiguration abgefragt",
+        "setConfig": "Projekt empfangen",
+        "setConfigSeen": "{{time}}, Seriennummer {{serials}}",
+        "never": "noch nicht",
+        "steps": "Letzte Befehle des Miniservers ({{count}})",
+        "unhandled": "Befehle ohne Antwort ({{count}}) — bitte Screenshot schicken",
+        "unhandledNone": "Gekoppelt. Bisher hat der Miniserver nichts geschickt, was dieser Server nicht beantworten kann.",
+        "captureHint": "Aufzeichnung: speichert zwei Minuten lang alles, was auf irgendeinem Port ankommt. Starten, dann in Loxone Config die Tree-Turbo-Suche ausführen.",
+        "captureRunning": "Zeichnet auf, noch {{seconds}} s. Jetzt in Loxone Config die Tree-Turbo-Suche starten.",
+        "captureStart": "Aufzeichnung starten",
+        "captureStop": "Aufzeichnung beenden",
+        "captureEntries": "Aufgezeichnet ({{count}}) — bitte Screenshot schicken"
+      }
     },
     "add": {
       "button": "Zone hinzufügen",
@@ -1356,6 +1465,19 @@
     "zoneCount_other": "{{count}} Zonen",
     "noZonesForDevice": "Keine Zonen für dieses Gerät konfiguriert.",
     "addExtension": "Extension hinzufügen",
+    "removeExtension": "Entfernen",
+    "extensionWaiting": "Seriennummer {{serial}}. Der Miniserver wurde darüber informiert. In Loxone Config die Tree-Turbo-Suche dieses Audioservers starten, die Extension einlernen und das Projekt übertragen. Die Zonen erscheinen danach hier. Taucht sie in der Suche nicht auf, zeigt das Loxone-Fenster unter „Befehle ohne Antwort“, was der Miniserver gefragt hat.",
+    "extensionFailedTitle": "Extension konnte nicht hinzugefügt werden",
+    "extensionRemoveFailedTitle": "Extension konnte nicht entfernt werden",
+    "extensionInUse": "Loxone Config hat dieser Extension Zonen zugewiesen. Entferne sie dort und übertrage das Projekt.",
+    "extensionNotFound": "Diese Extension gibt es nicht mehr.",
+    "extensionNoSerial": "Der Audioserver hat keine gültige Seriennummer, aus der sich eine ableiten lässt. Prüfe sie im Loxone-Fenster.",
+    "miniserverChanged": {
+      "title": "Der Miniserver hat eine neue Adresse",
+      "message": "Bisher war es {{from}}, jetzt meldet er sich von {{to}}. Die Wiedergabe läuft weiter, die Anmeldung mit Loxone-Benutzern bleibt aber gesperrt, bis du die Adresse bestätigst. Bestätige sie nur, wenn du sie selbst geändert hast.",
+      "confirm": "Adresse bestätigen",
+      "failedTitle": "Adresse konnte nicht bestätigt werden"
+    },
     "extensionLimitTitle": "Extension-Limit erreicht",
     "extensionLimitMessage": "Maximal {{max}} Extensions erreicht.",
     "extensionDefaultName": "Stereo Extension {{index}}",
@@ -1427,7 +1549,7 @@
       "groupPrefix": "Gruppe: {{name}}",
       "groupPlayback": "Wiedergabe",
       "groupAudio": "Audio",
-      "groupSystem": "Power & System",
+      "groupSystem": "Strom & System",
       "groupControl": "Steuerung"
     },
     "eq": {
@@ -1534,7 +1656,10 @@
       "snapcast": "Snapcast",
       "castSnapcast": "Cast (Snapcast)",
       "streamPrefix": "Stream: {{id}}",
-      "unknownClient": "Unbekannter Client"
+      "unknownClient": "Unbekannter Client",
+      "airplayBuffer": "Puffer (ms)",
+      "airplayBufferHint": "Vorauspuffer des Geräts. Standard 750; erhöhe ihn (z. B. 1500), wenn das Gerät stockt. Bereich 250–5000.",
+      "maPlayerGroup": "Player-Gruppe"
     },
     "spotify": {
       "connectTitle": "Spotify Connect",
@@ -1701,7 +1826,7 @@
       "groupPairing": "Koppeln",
       "windowTitle": "Sichtbar bleiben für",
       "windowCopy": "Wie lange der Lautsprecher nach dem Koppeln-Knopf sichtbar ist.",
-      "pinTitle": "Kennung",
+      "pinTitle": "Kopplungscode",
       "pinCopy": "Für Telefone, die danach fragen. Die meisten bestätigen stattdessen.",
       "pinNone": "keine",
       "controlTitle": "Telefon darf den Raum steuern",
@@ -1732,7 +1857,10 @@
       "volumeCard": "Immer die Soundkarte",
       "volumeSoftware": "Immer in Software",
       "volumeHook": "Das Lautstärke-Skript ausführen"
-    }
+    },
+    "loading": "Zonen werden geladen…",
+    "loadFailed": "Die Zonen konnten nicht geladen werden",
+    "retry": "Erneut versuchen"
   },
   "access": {
     "eyebrow": "Zugang",
@@ -1769,7 +1897,7 @@
         "name": "Loxone Audio Server",
         "purpose": "Eine vollwertige Loxone-Audioserver-Implementierung: fügt sich vollständig in dein Loxone-Setup ein und verhält sich wie ein echtes Gerät.",
         "waiting": "An — warte auf Kopplung",
-        "hint": "Einschalten kannst du das unter Player, mit der Option „Loxone integriert“."
+        "hint": "Einschalten kannst du das unter Zonen, mit der Option „Loxone integriert“."
       },
       "webdav": {
         "name": "Netzlaufwerk",
@@ -1779,7 +1907,7 @@
         "name": "Hausautomation (MQTT)",
         "purpose": "Sendet an einen MQTT-Broker, was in jeder Zone läuft, und nimmt auf demselben Weg Befehle an — so kann die Hausautomation anzeigen und steuern, ohne diesen Server ständig abzufragen.",
         "brokerLabel": "Broker-Adresse",
-        "brokerDesc": "Die Adresse deines MQTT-Brokers und der Port, falls es nicht der üblich 1883 ist.",
+        "brokerDesc": "Die Adresse deines MQTT-Brokers und der Port, falls es nicht der übliche 1883 ist.",
         "authLabel": "Anmeldung",
         "authDesc": "Lass beide Felder leer, wenn dein Broker Verbindungen ohne Passwort annimmt.",
         "usernamePlaceholder": "Benutzername",
@@ -1805,6 +1933,41 @@
         "close": "Schließen",
         "controlNote": "Wer an deinen Broker veröffentlichen darf, kann diesen Server steuern — genauso wie jeder, der mitlesen darf, sieht was läuft. Wer das ist, legst du über die Konten und Rechte deines Brokers fest."
       }
+    },
+    "users": {
+      "eyebrow": "Benutzer",
+      "title": "Wer sich anmelden darf",
+      "desc": "Diese Konten gelten für diese Verwaltung, für Apps über die Subsonic-API und für das Netzlaufwerk.",
+      "add": "Konto anlegen",
+      "edit": "Bearbeiten",
+      "editNamed": "{{name}} bearbeiten",
+      "delete": "Löschen",
+      "deleteNamed": "{{name}} löschen",
+      "cancel": "Abbrechen",
+      "save": "Speichern",
+      "saving": "Wird gespeichert…",
+      "empty": "Noch keine Konten. Solange es keinen Administrator gibt, kann jeder im Netzwerk diese Verwaltung öffnen.",
+      "roleAdmin": "Administrator",
+      "roleListener": "Nur Musik hören",
+      "fromLoxone": "vom Miniserver",
+      "lastAdmin": "einziger Administrator, daher nicht löschbar",
+      "addTitle": "Konto anlegen",
+      "editTitle": "{{name}} bearbeiten",
+      "nameLabel": "Benutzername",
+      "nameHint": "Buchstaben, Ziffern und . _ @ -",
+      "passwordLabel": "Passwort",
+      "newPasswordLabel": "Neues Passwort",
+      "keepPassword": "Leer lassen, um das bisherige zu behalten.",
+      "repeatLabel": "Passwort wiederholen",
+      "adminLabel": "Administrator",
+      "adminHint": "Darf diese Verwaltung öffnen und alles ändern. Ohne das kann das Konto nur Musik abrufen.",
+      "nameInvalid": "Der Benutzername darf nur Buchstaben, Ziffern und . _ @ - enthalten, höchstens 64 Zeichen.",
+      "nameTaken": "Dieses Konto gibt es schon.",
+      "passwordRequired": "Bitte ein Passwort eingeben.",
+      "passwordMismatch": "Die beiden Passwörter stimmen nicht überein.",
+      "deleteTitle": "{{name}} löschen?",
+      "deleteMessage": "Das Konto kann sich danach nirgends mehr anmelden. Offene Sitzungen enden sofort.",
+      "deleteFailed": "Konto konnte nicht gelöscht werden"
     }
   },
   "audioserverClients": {
@@ -1821,9 +1984,8 @@
     "lastSeen": "Zuletzt gehört {{when}}",
     "neverSeen": "Noch nichts gehört.",
     "rtt": "{{ms}} ms zum Server",
-    "copyCommand": "Befehl kopieren",
     "emptyTitle": "Noch keine Geräte",
-    "emptyBody": "Führe das auf jedem Raspberry Pi aus, den du ins System holen willst. Es macht die Maschine zur Appliance: sie findet diesen Server selbst, erscheint hier, und dann entscheidest du, was sie tut.",
+    "emptyBody": "Hier erscheinen Raspberry Pis und ähnliche Geräte, auf denen der Audioserver Client läuft. Sie finden diesen Server selbst, und dann entscheidest du, was sie tun. Ein fertiges Installationspaket für den Client gibt es für diese Version noch nicht.",
     "states": {
       "idle": "bereit",
       "connecting": "verbindet",
@@ -1932,7 +2094,7 @@
     "emptyHint": "Ein Gerät kann in einem Raum Musik abspielen, an einem Plattenspieler oder CD-Player mithören, ein Handy über Bluetooth annehmen und eine Beoremote One bedienen. Alle vier sind optional und voneinander unabhängig — ein Pi am Plattenspieler braucht keinen eigenen Lautsprecher, und der Raum, in dem es klingt, darf eine ganz andere Kiste sein.",
     "installEyebrow": "Installation",
     "addTitle": "Weiteres Gerät hinzufügen",
-    "addBody": "Führe das auf dem nächsten Raspberry Pi aus. Er findet diesen Server selbst und erscheint dann hier.",
+    "addBody": "Sobald der Audioserver Client auf einem weiteren Gerät im selben Netzwerk läuft, findet es diesen Server selbst und erscheint hier. Ein fertiges Installationspaket für den Client gibt es für diese Version noch nicht.",
     "eyebrow": "Audioserver Client",
     "online": "Online",
     "offline": "Nicht verbunden",
@@ -2042,6 +2204,17 @@
       "action": "Verschieben",
       "title": "Diesen Lautsprecher verschieben?",
       "message": "{{name}} gehört dann nicht mehr zu diesem Server. Er meldet sich wieder bei allen Servern im Netzwerk, und du übernimmst ihn auf dem gewünschten."
-    }
+    },
+    "loading": "Geräte werden geladen…"
+  },
+  "crash": {
+    "title": "Etwas ist schiefgelaufen",
+    "unknown": "Unerwarteter Fehler",
+    "reload": "Seite neu laden",
+    "copy": "Fehler kopieren",
+    "hint": "Wenn das wiederholt passiert, öffne die Browserkonsole und teile den Stacktrace."
+  },
+  "common": {
+    "select": "Auswählen…"
   }
 }

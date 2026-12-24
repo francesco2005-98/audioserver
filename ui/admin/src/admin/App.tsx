@@ -13,6 +13,7 @@ import { fetchAdminSession, getLastAdminUsername, loginAdmin, logoutAdmin, setup
 import type { AdminSession } from './services/auth';
 import { fetchStatus } from './services/statusApi';
 import { restartServer } from './services/setupApi';
+import i18n from './i18n';
 import { setApiBase } from './config/apiConfig';
 import type { StatusResponse } from './types/api';
 
@@ -62,7 +63,7 @@ function AppRoot({ onSwitchServer }: AppRootProps): JSX.Element {
       if (status.paired === false) setForceLogin(false);
       return status;
     } catch {
-      setApiStatus(null);
+      // The last answer stands: one slow read must not look like a server nobody has signed in to.
       return null;
     } finally {
       window.clearTimeout(timer);
@@ -73,13 +74,15 @@ function AppRoot({ onSwitchServer }: AppRootProps): JSX.Element {
     void refreshApiStatus();
   }, [refreshApiStatus]);
 
+  // Unpaired, or no answer yet — a server that was still starting when the page opened.
+  const keepAsking = !apiStatus || apiStatus.paired === false;
   React.useEffect(() => {
-    if (apiStatus?.paired !== false) return;
+    if (!keepAsking) return;
     const interval = window.setInterval(() => {
       void refreshApiStatus();
     }, 5000);
     return () => window.clearInterval(interval);
-  }, [apiStatus?.paired, refreshApiStatus]);
+  }, [keepAsking, refreshApiStatus]);
 
   React.useEffect(() => {
     if (!requiresLogin) {
@@ -115,7 +118,7 @@ function AppRoot({ onSwitchServer }: AppRootProps): JSX.Element {
       logoutAdmin().catch(() => undefined);
       setSession(null);
       setAuthError(null);
-      setAuthNotice('Reauthentication required after server restart.');
+      setAuthNotice(i18n.t('login.reauth'));
       setForceLogin(true);
     };
     window.addEventListener('lox:auth-reset', resetAuth);
@@ -178,7 +181,7 @@ function AppRoot({ onSwitchServer }: AppRootProps): JSX.Element {
       // (the server name, versions, package inventory) arrives on this second read.
       await refreshApiStatus();
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Unable to sign in. Try again.');
+      setAuthError(err instanceof Error ? err.message : i18n.t('login.errors.failed'));
     } finally {
       setAuthSubmitting(false);
     }

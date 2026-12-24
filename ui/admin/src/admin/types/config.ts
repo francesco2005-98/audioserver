@@ -24,6 +24,8 @@ export type SystemConfig = {
   miniserver?: {
     ip?: string;
     serial?: string;
+    /** Address logins with Loxone users are checked against; differs from `ip` until confirmed. */
+    loginHost?: string;
   };
   audioserver?: AudioServerConfig;
 };

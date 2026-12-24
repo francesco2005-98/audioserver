@@ -143,7 +143,9 @@ async function handleConfigUpdate(
       if (host) target.host = host;
       else delete target.host;
     }
+    // An emptied field goes back to the protocol's own port.
     if (port !== undefined) target.port = port;
+    else if (body.port !== undefined) delete target.port;
     if (body.protocol !== undefined) target.protocol = body.protocol as 'mqtt' | 'mqtts';
     if (body.username !== undefined) {
       const username = String(body.username).trim();

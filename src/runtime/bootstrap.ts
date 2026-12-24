@@ -15,6 +15,11 @@ import { WebdavServer } from '@/adapters/webdav/webdavServer';
 import { SsdpAdvertiser } from '@audioserver/node-upnp';
 import { DlnaInputService } from '@/adapters/inputs/dlna/dlnaInputService';
 import { BluetoothInputService } from '@/adapters/inputs/bluetooth/bluetoothInputService';
+import { BackupService } from '@/application/backup/backupService';
+import { readAlertFile } from '@/application/alerts/alertFileManager';
+import { resetKeyCache } from '@/application/auth/secretStore';
+import { isUsableStorage } from '@/adapters/content/storage/storageManager';
+import { SceneStore } from '@/application/scenes/sceneStore';
 import { CustomRadioStore } from '@/adapters/content/providers/customRadioStore';
 import { SpotifyServiceManagerProvider } from '@/adapters/content/providers/spotifyServiceManager';
 import { createStreamProviders } from '@/runtime/streamProviders';
@@ -22,6 +27,8 @@ import { createApiZoneResolvers } from '@/runtime/apiZoneResolvers';
 import { HttpService } from '@/adapters/http';
 import { LoxoneHttpService } from '@/adapters/loxone/http';
 import { notifyMiniserverStartup } from '@/adapters/loxone/miniserverStartup';
+import { loxonePairingMonitor } from '@/adapters/loxone/pairingMonitor';
+import { applyTimezone } from '@/shared/time/timezone';
 import { LoxoneCommandProcessor } from '@/adapters/loxone/http/commandProcessor';
 import { BrowserZoneRegistry } from '@/application/zones/browserZoneRegistry';
 import { createInputsAdapter } from '@/adapters/inputs/InputsAdapter';
@@ -71,7 +78,7 @@ import { AudioserverCoreMdnsService } from '@/adapters/discovery/audioserverCore
 import { AudioserverCorePeerRegistry } from '@/adapters/discovery/audioserverCorePeerRegistry';
 import { SnapcastMdnsService } from '@/adapters/outputs/snapcast/snapcastMdnsService';
 import { SendspinServerAdvertiser } from '@/adapters/outputs/sendspin/sendspinServerAdvertiser';
-import { loadSendspinIdentity } from '@/adapters/outputs/sendspin/sendspinIdentity';
+import { loadSendspinIdentity, resetSendspinIdentityCache } from '@/adapters/outputs/sendspin/sendspinIdentity';
 import { sendspinCore } from '@audioserver/node-sendspin';
 import type { MdnsLifecycleService } from '@/adapters/discovery/mdnsLifecycle';
 import { createAirplayGroupController } from '@/application/outputs/airplayGroupController';
@@ -99,7 +106,7 @@ import { readBuildVersion } from '@/shared/serverVersion';
 import { ConnectionRegistry } from '@/adapters/loxone/ws/connectionRegistry';
 import { LoxoneWsNotifier } from '@/adapters/loxone/ws/notifier';
 import { ServerHeartbeat } from '@/adapters/loxone/ws/serverHeartbeat';
-import { LoxoneConfigService } from '@/adapters/loxone/services/loxoneConfigService';
+import { LoxoneConfigService, onExtensionsChanged } from '@/adapters/loxone/services/loxoneConfigService';
 import { stopWithTimeout } from '@/runtime/stopWithTimeout';
 import { startWithTimeout } from '@/runtime/startWithTimeout';
 
@@ -246,6 +253,7 @@ export function createRuntime(): Runtime {
     }),
   );
   const customRadioStore = new CustomRadioStore();
+  const sceneStore = new SceneStore();
   const spotifyManagerProvider = new SpotifyServiceManagerProvider(configPort);
   const spotifyDeviceRegistry = new SpotifyDeviceRegistry();
   let outputHandlers: OutputHandlers | null = null;
@@ -279,7 +287,6 @@ export function createRuntime(): Runtime {
   const lineInRegistry = new LineInIngestRegistry();
   const mdnsService = new MdnsService();
   const audioserverCorePeers = new AudioserverCorePeerRegistry(mdnsService);
-  audioserverCorePeers.start();
   const sendspinConnector = new SendspinClientConnector(mdnsService);
   let sendspinServerAdvertiser: SendspinServerAdvertiser | null = null;
   let audioserverCoreMdnsService: AudioserverCoreMdnsService | null = null;
@@ -293,6 +300,7 @@ export function createRuntime(): Runtime {
   const mdnsServices: MdnsLifecycleService[] = [];
   const streamEvents = new StreamEvents();
   const serverHeartbeat = new ServerHeartbeat(connectionRegistry);
+  onExtensionsChanged(() => serverHeartbeat.emit(configPort));
   const sendspinHookRegistry = new SendspinHookRegistry();
   const sendspinLineInService = new SendspinLineInService(lineInRegistry, sendspinHookRegistry, configPort);
   const dlnaLineInService = new DlnaLineInService(lineInRegistry, configPort, ssdpAdvertiser, dlnaHttpPort);
@@ -347,6 +355,21 @@ export function createRuntime(): Runtime {
     configPort,
     spotifyManagerProvider,
     customRadioStore,
+  });
+  const backupService = new BackupService({
+    getConfig: () => configPort.getConfig(),
+    serverVersion: readBuildVersion(),
+    alertFiles: alertFilesPort,
+    readAlertFile,
+    exportPlaylists: () => contentManager.exportLocalPlaylists(),
+    replacePlaylists: (playlists) => contentManager.replaceLocalPlaylists(playlists),
+    isUsableStorage,
+    onFilesReplaced: () => {
+      resetKeyCache();
+      resetSendspinIdentityCache();
+      customRadioStore.reload();
+      sceneStore.reload();
+    },
   });
   /*
    * Prepared waveforms, over the library's own sidecar table.
@@ -528,7 +551,11 @@ export function createRuntime(): Runtime {
   }
 
   async function startServices(): Promise<void> {
+    // Before anything is read: a restored backup replaces the files the rest of this starts from.
+    await backupService.applyStagedFiles();
     const storedConfig = await configPort.load();
+    // The zone the Miniserver sent outranks TZ from the container, which is only a default.
+    const timezone = applyTimezone(storedConfig.system?.audioserver?.timezone);
     const config = loadConfig(storedConfig.system?.audioserver?.macId);
     const logLevel = storedConfig.system?.logging?.consoleLevel ?? config.env.logLevel;
     logManager.configure({ level: logLevel });
@@ -548,13 +575,24 @@ export function createRuntime(): Runtime {
     // Miniserver pairs.
     const loxoneEnabled = storedConfig.system?.audioserver?.loxoneEnabled === true;
 
+    // Here rather than where it is built, because every stop ends it, a soft restart's too.
+    audioserverCorePeers.start();
+
     log.info('bootstrapping audio server', {
       env: config.env.nodeEnv,
       loxoneEnabled,
+      timezone,
     });
 
     await zoneManager.initialize();
     await contentManager.reinitialize();
+    if (await backupService.applyStagedContent()) {
+      // Mounts the restored network shares and finds their music.
+      void contentManager.rescanLibrary().catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        log.warn('library scan after the restore failed', { message });
+      });
+    }
     // After the zones exist: every idle zone comes up showing its first room favourite, stopped,
     // the way a real Audioserver does. See FavoritesManager.primeZones.
     await favoritesManager.primeZones();
@@ -599,8 +637,6 @@ export function createRuntime(): Runtime {
         contentManager,
         onConfigured: () => {
           serverHeartbeat.emit(configPort);
-          loxoneService?.refreshAnnouncement();
-          void notifyMiniserverStartup(configPort.getConfig());
         },
       });
     }
@@ -621,12 +657,13 @@ export function createRuntime(): Runtime {
         zoneManager,
         configPort,
         groupSync: groupManager,
-        mdns: mdnsService,
       });
       loxoneService = service;
       try {
         await service.start();
+        loxonePairingMonitor.started();
       } catch (error) {
+        loxonePairingMonitor.startFailed(error);
         // Roll back so a retry isn't blocked by a half-started subsystem (and the
         // gateway doesn't keep accepting Loxone commands nothing is serving).
         try {
@@ -654,6 +691,7 @@ export function createRuntime(): Runtime {
         await loxoneService.stop();
         loxoneService = null;
       }
+      loxonePairingMonitor.stopped();
       httpService?.setLoxoneProcessor(null);
       if (persist) {
         await configPort.updateConfig((cfg) => {
@@ -695,6 +733,9 @@ export function createRuntime(): Runtime {
             streamFormat: resolveStreamFormat,
             volumeLimits: resolveVolumeLimits(state.id),
             powerState: resolvePowerState,
+            outputSync: (zoneId) => zoneManager.getOutputSyncStatus(zoneId),
+            group: (zoneId) => zoneManager.getGroupMembership(zoneId),
+            session: (zoneId) => zoneSessions.get(zoneId) ?? null,
           }),
         ),
       {
@@ -777,6 +818,8 @@ export function createRuntime(): Runtime {
       // Attached at runtime via setLoxoneProcessor (enableLoxone), so starts null.
       loxoneProcessor: null,
       connectionRegistry,
+      sceneStore,
+      backup: backupService,
       apiEventHub,
       resolveOutputDevice,
       resolveOutputProtocol,
@@ -869,7 +912,15 @@ export function createRuntime(): Runtime {
     // Bring the Loxone subsystem up if it's connected. Same path a runtime connect
     // uses; persist=false because the flag is already set. A plain server skips it.
     if (loxoneEnabled) {
-      await startWithTimeout('loxone', () => enableLoxone(false), LOXONE_START_TIMEOUT_MS);
+      // A taken Loxone port must not take the whole server down with it. The
+      // reason is shown in the Loxone window, and connecting again retries.
+      try {
+        await startWithTimeout('loxone', () => enableLoxone(false), LOXONE_START_TIMEOUT_MS);
+      } catch (error) {
+        log.error('loxone subsystem could not start', {
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
     }
 
     // Not just a log line: this is what /ready and /health answer from, so a supervisor

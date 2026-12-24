@@ -112,19 +112,13 @@ export class SubscriberFanout {
       subscriberCount: this.subscribers.size,
     });
     const remove = () => {
-      this.clearBackpressure(stream);
-      if (this.subscribers.delete(stream)) {
-        const tag = this.subscriberLabels.get(stream);
-        this.subscriberLabels.delete(stream);
+      if (this.remove(stream)) {
         this.log.debug('audio subscriber detached', {
           zoneId: options.zoneId,
           profile: options.profile,
-          label: tag ?? label,
+          label,
           subscriberCount: this.subscribers.size,
         });
-        if (this.subscribers.size === 0) {
-          this.upstream.pause();
-        }
       }
     };
     stream.on('close', remove);
@@ -135,11 +129,7 @@ export class SubscriberFanout {
   public write(chunk: Buffer): void {
     for (const subscriber of Array.from(this.subscribers)) {
       if (subscriber.writableEnded) {
-        this.clearBackpressure(subscriber);
-        this.subscribers.delete(subscriber);
-        if (this.subscribers.size === 0) {
-          this.upstream.pause();
-        }
+        this.remove(subscriber);
         continue;
       }
       const ok = subscriber.write(chunk);
@@ -149,8 +139,7 @@ export class SubscriberFanout {
         this.addBackpressure(subscriber);
         if (pending > this.maxLagBytes) {
           subscriber.destroy();
-          this.subscribers.delete(subscriber);
-          this.clearBackpressure(subscriber);
+          this.remove(subscriber);
           this.dropCount += 1;
           this.lastDropAt = Date.now();
         }
@@ -173,6 +162,19 @@ export class SubscriberFanout {
     }
     this.backpressureListeners.clear();
     this.backpressureCount = 0;
+  }
+
+  /** Forget a subscriber, and stop the producer when it was the last one. */
+  private remove(subscriber: PassThrough): boolean {
+    this.clearBackpressure(subscriber);
+    this.subscriberLabels.delete(subscriber);
+    if (!this.subscribers.delete(subscriber)) {
+      return false;
+    }
+    if (this.subscribers.size === 0) {
+      this.upstream.pause();
+    }
+    return true;
   }
 
   private addBackpressure(subscriber: PassThrough): void {

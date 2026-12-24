@@ -15,12 +15,15 @@ import {
   mapRecommendationItem,
   pickAlbumShelf,
 } from './appleMusicParsers';
-import { getShippedDeveloperToken, buildBaseHeaders, scrapeBearerToken, describeFetchError } from './appleMusicAuth';
+import { estimatedPage, knownPage } from '@/adapters/content/folderPage';
+import { getShippedDeveloperToken, usableDeveloperToken, buildBaseHeaders, scrapeBearerToken, describeFetchError } from './appleMusicAuth';
 import { collageKey, collageCachedUrl, ensureCollage } from '@/shared/playlistCollage';
 import type { ContentProvider, ProviderSearchCategories, ProviderSearchResult } from '@/adapters/content/ContentProvider';
 
 const APPLE_MUSIC_API_BASE = 'https://amp-api.music.apple.com/v1';
 const BEARER_TOKEN_TTL_MS = 30 * 60 * 1000;
+/** How long to go on with the default storefront before asking for the account's again. */
+const STOREFRONT_RETRY_MS = 60 * 1000;
 
 /** The largest page Apple's API accepts. Beyond it the request is rejected, not truncated. */
 const APPLE_MAX_PAGE = 100;
@@ -67,6 +70,7 @@ export class AppleMusicProvider implements ContentProvider {
   private bearerTokenPromise: Promise<string | null> | null = null;
   private storefrontResolved = false;
   private storefrontPromise: Promise<string> | null = null;
+  private storefrontRetryAt = 0;
 
   constructor(options: AppleMusicProviderOptions) {
     this.providerId = options.providerId;
@@ -112,130 +116,53 @@ export class AppleMusicProvider implements ContentProvider {
         return this.buildRootFolder(offset);
       case 'albums': {
         const albumResult = await this.inPages((size, from) => this.fetchLibraryAlbums(size, from), limit || 50, offset);
-        return {
-          id: folderId,
-          name: 'Albums',
-          service: 'applemusic',
-          start: offset,
-          totalitems: typeof albumResult.total === 'number' ? albumResult.total : albumResult.items.length,
-          items: albumResult.items,
-        };
+        return this.page(folderId, 'Albums', albumResult, offset, limit || 50);
       }
       case 'artists': {
         const artistResult = await this.inPages((size, from) => this.fetchLibraryArtists(size, from), limit || 50, offset);
-        return {
-          id: folderId,
-          name: 'Artists',
-          service: 'applemusic',
-          start: offset,
-          totalitems: typeof artistResult.total === 'number' ? artistResult.total : artistResult.items.length,
-          items: artistResult.items,
-        };
+        return this.page(folderId, 'Artists', artistResult, offset, limit || 50);
       }
       case 'playlists': {
         const playlistResult = await this.inPages((size, from) => this.fetchLibraryPlaylists(size, from), limit || 50, offset);
-        return {
-          id: folderId,
-          name: 'Playlists',
-          service: 'applemusic',
-          start: offset,
-          totalitems: typeof playlistResult.total === 'number' ? playlistResult.total : playlistResult.items.length,
-          items: playlistResult.items,
-        };
+        return this.page(folderId, 'Playlists', playlistResult, offset, limit || 50);
       }
       case 'newReleases': {
         const newResult = await this.fetchNewReleases(limit || 50, offset);
-        return {
-          id: folderId,
-          name: 'New Releases',
-          service: 'applemusic',
-          start: offset,
-          totalitems: typeof newResult.total === 'number' ? newResult.total : newResult.items.length,
-          items: newResult.items,
-        };
+        return this.page(folderId, 'New Releases', newResult, offset, limit || 50);
       }
       case 'recommendationsPlaylists': {
         const recResult = await this.fetchRecommendations(limit || 50, offset, new Set(['playlists']));
-        return {
-          id: folderId,
-          name: 'Recommended Playlists',
-          service: 'applemusic',
-          start: offset,
-          totalitems: typeof recResult.total === 'number' ? recResult.total : recResult.items.length,
-          items: recResult.items,
-        };
+        return this.page(folderId, 'Recommended Playlists', recResult, offset, limit || 50);
       }
       case 'recommendationsAlbums': {
         const recResult = await this.fetchRecommendations(limit || 50, offset, new Set(['albums']));
-        return {
-          id: folderId,
-          name: 'Recommended Albums',
-          service: 'applemusic',
-          start: offset,
-          totalitems: typeof recResult.total === 'number' ? recResult.total : recResult.items.length,
-          items: recResult.items,
-        };
+        return this.page(folderId, 'Recommended Albums', recResult, offset, limit || 50);
       }
       case 'songs': {
         const songsResult = await this.inPages((size, from) => this.fetchLibrarySongs(size, from), limit || 50, offset);
-        return {
-          id: folderId,
-          name: 'Songs',
-          service: 'applemusic',
-          start: offset,
-          totalitems: typeof songsResult.total === 'number' ? songsResult.total : songsResult.items.length,
-          items: songsResult.items,
-        };
+        return this.page(folderId, 'Songs', songsResult, offset, limit || 50);
       }
       case 'recent': {
         const recentResult = await this.inPages((size, from) => this.fetchLibraryRecentAlbums(size, from), limit || 50, offset);
-        return {
-          id: folderId,
-          name: 'Recently Added',
-          service: 'applemusic',
-          start: offset,
-          totalitems: typeof recentResult.total === 'number' ? recentResult.total : recentResult.items.length,
-          items: recentResult.items,
-        };
+        return this.page(folderId, 'Recently Added', recentResult, offset, limit || 50);
       }
       case 'albumItem': {
         const result = normalized.source === 'library'
           ? await this.inPages((size, from) => this.fetchLibraryAlbumTracks(normalized.id, size, from), limit || 50, offset)
           : await this.inPages((size, from) => this.fetchAlbumTracks(normalized.id, size, from), limit || 50, offset);
-        return {
-          id: folderId,
-          name: 'Album',
-          service: 'applemusic',
-          start: offset,
-          totalitems: typeof result.total === 'number' ? result.total : result.items.length,
-          items: result.items,
-        };
+        return this.page(folderId, 'Album', result, offset, limit || 50);
       }
       case 'artistItem': {
         const result = normalized.source === 'library'
           ? await this.inPages((size, from) => this.fetchLibraryArtistAlbums(normalized.id, size, from), limit || 50, offset)
           : await this.inPages((size, from) => this.fetchArtistTopTracks(normalized.id, size, from), limit || 50, offset);
-        return {
-          id: folderId,
-          name: 'Artist',
-          service: 'applemusic',
-          start: offset,
-          totalitems: typeof result.total === 'number' ? result.total : result.items.length,
-          items: result.items,
-        };
+        return this.page(folderId, 'Artist', result, offset, limit || 50);
       }
       case 'playlistItem': {
         const result = normalized.source === 'library'
           ? await this.inPages((size, from) => this.fetchLibraryPlaylistTracks(normalized.id, size, from), limit || 50, offset)
           : await this.inPages((size, from) => this.fetchPlaylistTracks(normalized.id, size, from), limit || 50, offset);
-        return {
-          id: folderId,
-          name: 'Playlist',
-          service: 'applemusic',
-          start: offset,
-          totalitems: typeof result.total === 'number' ? result.total : result.items.length,
-          items: result.items,
-        };
+        return this.page(folderId, 'Playlist', result, offset, limit || 50);
       }
       default:
         return {
@@ -247,6 +174,23 @@ export class AppleMusicProvider implements ContentProvider {
           items: [],
         };
     }
+  }
+
+  /**
+   * Apple states a total for library lists only. For a catalogue album or playlist it is missing,
+   * and taking the page's own length for it ended a 300-track playlist after the first page.
+   */
+  private page(
+    id: string,
+    name: string,
+    result: { items: ContentFolderItem[]; total?: number },
+    offset: number,
+    limit: number,
+  ): ContentFolder {
+    const base = { id, name, service: 'applemusic', start: offset, items: result.items };
+    return typeof result.total === 'number'
+      ? knownPage(base, result.total)
+      : estimatedPage(base, limit);
   }
 
   public async getTrack(trackId: string): Promise<ContentFolderItem | null> {
@@ -686,8 +630,9 @@ export class AppleMusicProvider implements ContentProvider {
     const items: ContentFolderItem[] = [];
     let total: number | undefined;
     let cursor = offset;
-    while (items.length < limit) {
-      const page = await fetchPage(Math.min(APPLE_MAX_PAGE, limit - items.length), cursor);
+    while (cursor < offset + limit) {
+      const size = Math.min(APPLE_MAX_PAGE, offset + limit - cursor);
+      const page = await fetchPage(size, cursor);
       if (typeof page.total === 'number') {
         total = page.total;
       }
@@ -695,7 +640,8 @@ export class AppleMusicProvider implements ContentProvider {
         break;
       }
       items.push(...page.items);
-      cursor += page.items.length;
+      // Counts what was asked for: withdrawn tracks are left out of the page but keep their place.
+      cursor += size;
       if (typeof total === 'number' && cursor >= total) {
         break;
       }
@@ -935,7 +881,7 @@ export class AppleMusicProvider implements ContentProvider {
   private async buildAuthHeaders(): Promise<Record<string, string>> {
     const headers = buildBaseHeaders(this.userToken);
     // Prefer a configured developer token, then the shipped one (only if unexpired); scrape last.
-    let bearer: string | null = this.developerToken ?? getShippedDeveloperToken();
+    let bearer: string | null = usableDeveloperToken(this.developerToken) ?? getShippedDeveloperToken();
     if (!bearer) bearer = await this.ensureBearerToken();
     if (bearer) {
       headers.authorization = `Bearer ${bearer}`;
@@ -982,7 +928,7 @@ export class AppleMusicProvider implements ContentProvider {
   }
 
   private async ensureStorefront(): Promise<string> {
-    if (this.storefrontResolved) {
+    if (this.storefrontResolved || Date.now() < this.storefrontRetryAt) {
       return this.storefront;
     }
     if (this.storefrontPromise) {
@@ -994,6 +940,12 @@ export class AppleMusicProvider implements ContentProvider {
         return this.storefront;
       }
       const account = await this.fetchJson<any>(`${APPLE_MUSIC_API_BASE}/me/account?meta=subscription`);
+      if (!account) {
+        // Not an answer. Settling for the default here browsed a German account in the US
+        // catalogue until the next restart, because the network was slow at boot.
+        this.storefrontRetryAt = Date.now() + STOREFRONT_RETRY_MS;
+        return this.storefront;
+      }
       const storefront = account?.meta?.subscription?.storefront;
       if (storefront) {
         this.storefront = String(storefront).toLowerCase();

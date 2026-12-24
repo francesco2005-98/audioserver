@@ -47,6 +47,8 @@ export class AirplayLaneSender implements AirplaySender {
   /** The lane that answered; null until one has. */
   private active: AirplaySender | null = null;
   private starting = false;
+  /** Bumped by stop(); an attempt that outlives it has to let go of what it opened. */
+  private stopEpoch = 0;
   /** Whether a refused AirPlay 2 handshake may fall through to RAOP. */
   private readonly raopFallback: boolean;
   /**
@@ -76,7 +78,7 @@ export class AirplayLaneSender implements AirplaySender {
               ...(config.port !== undefined ? { port: config.port } : {}),
               ...(config.password !== undefined ? { password: config.password } : {}),
               ...(config.name !== undefined ? { name: config.name } : {}),
-              ...(config.onUnavailable ? { onUnavailable: config.onUnavailable } : {}),
+              onUnavailable: (reason: string) => this.handleAp2Unavailable(reason),
             },
             context,
           );
@@ -133,7 +135,14 @@ export class AirplayLaneSender implements AirplaySender {
   }
 
   public stop(): void {
-    this.active?.stop();
+    this.stopEpoch += 1;
+    if (this.active) {
+      this.active.stop();
+    } else if (this.starting) {
+      // No lane has answered yet, but one of them is priming or shaking hands.
+      this.ap2?.stop();
+      this.raop.stop();
+    }
     // Which lane runs next is decided again from scratch: a device that was
     // simply asleep must not be written off as the other kind for good.
     this.active = null;
@@ -158,6 +167,17 @@ export class AirplayLaneSender implements AirplaySender {
   }
 
   /**
+   * AirPlay 2 giving up only takes the zone down when it was the lane playing, or the only one
+   * there is. During the handshake RAOP is still to come, and the zone stop this triggers ended
+   * the start before it was tried.
+   */
+  private handleAp2Unavailable(reason: string): void {
+    if (this.active === this.ap2 || !this.raopFallback) {
+      this.config.onUnavailable?.(reason);
+    }
+  }
+
+  /**
    * Run `attempt` on the chosen lane, or — while no lane has answered yet — on
    * AirPlay 2 first and RAOP after it refuses.
    */
@@ -171,10 +191,16 @@ export class AirplayLaneSender implements AirplaySender {
       return false;
     }
     this.starting = true;
+    const epoch = this.stopEpoch;
     try {
       const tryAp2 = this.ap2 !== null && this.proven !== 'raop';
       if (tryAp2 && this.ap2) {
-        if (await attempt(this.ap2)) {
+        const started = await attempt(this.ap2);
+        if (epoch !== this.stopEpoch) {
+          this.ap2.stop();
+          return false;
+        }
+        if (started) {
           this.active = this.ap2;
           this.proven = 'ap2';
           return true;
@@ -191,7 +217,8 @@ export class AirplayLaneSender implements AirplaySender {
           host: this.config.host,
         });
       }
-      if (await attempt(this.raop)) {
+      const started = await attempt(this.raop);
+      if (started && epoch === this.stopEpoch) {
         this.active = this.raop;
         this.proven = 'raop';
         return true;

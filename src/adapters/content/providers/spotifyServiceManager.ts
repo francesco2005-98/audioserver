@@ -903,19 +903,22 @@ export class SpotifyServiceManager {
     await this.configPort.updateConfig((cfg) => {
       const accounts = cfg.content.spotify.accounts || [];
       const idx = accounts.findIndex(
-        (acc) =>
+        (acc, index) =>
           (acc.id && acc.id === accountId) ||
           (acc.user && acc.user === accountId) ||
-          (acc.email && acc.email === accountId),
+          (acc.email && acc.email === accountId) ||
+          // An entry that names nobody goes by its position; see `reload`.
+          (!acc.id && !acc.user && !acc.email && accountId === `user${index + 1}`),
       );
 
       if (idx >= 0) {
         accounts[idx] = { ...accounts[idx], ...patch };
         updated = accounts[idx];
       } else {
-        const acc: SpotifyAccountConfig = { id: accountId, ...patch };
-        accounts.push(acc);
-        updated = acc;
+        // Removed while a token refresh was under way. Adding it here would bring a deleted
+        // account back as a nameless one.
+        this.log.info('spotify account no longer configured; token not saved', { accountId });
+        return;
       }
 
       cfg.content.spotify.accounts = accounts;

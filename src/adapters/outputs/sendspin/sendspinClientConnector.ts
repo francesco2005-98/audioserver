@@ -43,6 +43,8 @@ const INIT_REJECTIONS: Record<string, string> = {
 
 /** How long a client gets to say hello before the log says it has not. */
 const HELLO_WAIT_MS = 10_000;
+/** How long a dial may take before it is given up and retried; a powered-off host never answers. */
+const DIAL_TIMEOUT_MS = 10_000;
 /** A connection that lasted this long was working; its drop is not a repeat of an earlier one. */
 const HEALTHY_SESSION_MS = 60_000;
 /** The core protocol version node-sendspin speaks (`client/hello` `version`). */
@@ -112,8 +114,12 @@ export function describePairingRequired(reason: SendspinPairingRequiredReason): 
 export class SendspinClientConnector {
   private readonly log = createLogger('Sendspin', 'Connector');
   private readonly desiredClientIds = new Set<string>();
+  /** How many zones or satellites watch each id; several can share one client. */
+  private readonly watchCounts = new Map<string, number>();
   private readonly desiredReasons = new Map<string, 'discovery' | 'playback'>();
   private readonly activeSockets = new Map<string, WebSocket>();
+  /** URLs with a dial under way that has not opened yet. */
+  private readonly dialing = new Set<string>();
   private readonly socketReason = new Map<string, ConnectionReason>();
   private readonly socketClientId = new Map<string, string>();
   private readonly clientSocketUrl = new Map<string, string>();
@@ -146,15 +152,51 @@ export class SendspinClientConnector {
       this.configuredEndpointUrls.delete(normalized);
     }
     this.desiredClientIds.add(normalized);
+    this.watchCounts.set(normalized, (this.watchCounts.get(normalized) ?? 0) + 1);
     if (!this.desiredReasons.has(normalized)) {
       this.desiredReasons.set(normalized, 'discovery');
     }
+    // It may have left while nobody was watching, and so without `markInboundDisconnected`.
+    if (this.inboundClients.has(normalized) && !sendspinCore.getSessionByClientId(normalized)) {
+      this.inboundClients.delete(normalized);
+    }
+    this.adoptOpenSocket(normalized);
     if (this.shouldUseDirectDial(normalized)) {
       this.maybeConnectDirect(normalized);
     }
     this.ensureBrowser();
     this.retryKnownServices();
-    return () => this.unwatchClient(normalized);
+    let watching = true;
+    return () => {
+      if (watching) {
+        watching = false;
+        this.unwatchClient(normalized);
+      }
+    };
+  }
+
+  /**
+   * Pick up a socket to this client that is still open from an earlier watch.
+   *
+   * A zone that is reconfigured is torn down and built again while the connection stays up. The
+   * client names itself only once per connection, so without this a client configured by address
+   * was no longer resolved to its real id, and the rebuilt zone stayed silent until it reconnected.
+   */
+  private adoptOpenSocket(clientId: string): void {
+    for (const endpoint of this.endpointsFor(clientId)) {
+      for (const url of [endpoint.url, endpoint.url.replace(':8927/', ':8928/')]) {
+        const liveId = this.socketClientId.get(url);
+        if (!liveId || !this.activeSockets.has(url)) {
+          continue;
+        }
+        this.clientSocketUrl.set(clientId, url);
+        this.clientSocketUrl.set(liveId, url);
+        if (liveId !== clientId) {
+          this.updateResolvedClientId(clientId, liveId);
+        }
+        return;
+      }
+    }
   }
 
   /** Elevate a target client to playback priority (for reclaim during active playback). */
@@ -177,9 +219,26 @@ export class SendspinClientConnector {
   }
 
   private unwatchClient(clientId: string): void {
+    const remaining = (this.watchCounts.get(clientId) ?? 1) - 1;
+    if (remaining > 0) {
+      this.watchCounts.set(clientId, remaining);
+      return;
+    }
+    this.watchCounts.delete(clientId);
+    const resolved = this.resolvedClientIds.get(clientId);
+    this.resolvedClientIds.delete(clientId);
+    // The id it resolved to was only wanted on its behalf.
+    if (
+      resolved &&
+      !this.watchCounts.has(resolved) &&
+      ![...this.resolvedClientIds.values()].includes(resolved)
+    ) {
+      this.desiredClientIds.delete(resolved);
+      this.desiredReasons.delete(resolved);
+      this.clientSocketUrl.delete(resolved);
+    }
     this.desiredClientIds.delete(clientId);
     this.desiredReasons.delete(clientId);
-    this.resolvedClientIds.delete(clientId);
     this.resolveListeners.delete(clientId);
     this.configuredEndpointUrls.delete(clientId);
     const url = this.clientSocketUrl.get(clientId);
@@ -300,7 +359,7 @@ export class SendspinClientConnector {
       return;
     }
 
-    const matchedClientId = [...this.desiredClientIds].find((id) => this.serviceMatches(service, id));
+    const matchedClientId = this.findDesiredClient(service);
     if (!matchedClientId) {
       return;
     }
@@ -312,7 +371,11 @@ export class SendspinClientConnector {
   }
 
   private connect(endpoint: Endpoint): void {
-    if (this.activeSockets.has(endpoint.url)) {
+    if (this.activeSockets.has(endpoint.url) || this.dialing.has(endpoint.url)) {
+      return;
+    }
+    // Nobody watches this client any more; a retry of an earlier dial must not bring it back.
+    if (endpoint.clientId && !this.desiredClientIds.has(endpoint.clientId)) {
       return;
     }
     if (endpoint.clientId && this.inboundClients.has(endpoint.clientId)) {
@@ -349,13 +412,20 @@ export class SendspinClientConnector {
 
     let upgradeReq: IncomingMessage | null = null;
     let matchedDesired = false;
-    const ws = new WebSocket(endpoint.url);
+    const ws = new WebSocket(endpoint.url, { handshakeTimeout: DIAL_TIMEOUT_MS });
+    this.dialing.add(endpoint.url);
     const trace = this.traceSocket(ws);
     ws.on('upgrade', (req) => {
       upgradeReq = req;
     });
 
     ws.once('open', () => {
+      this.dialing.delete(endpoint.url);
+      this.failures.delete(endpoint.url);
+      if (endpoint.serviceName === 'direct-fallback' && endpoint.clientId) {
+        // This client lives on the other port: let the next redial find its way there again.
+        this.directPortFallbackTried.delete(endpoint.clientId);
+      }
       trace.openedAt = Date.now();
       trace.helloTimer = setTimeout(() => {
         trace.helloTimer = null;
@@ -430,6 +500,7 @@ export class SendspinClientConnector {
         clearTimeout(trace.helloTimer);
         trace.helloTimer = null;
       }
+      this.dialing.delete(endpoint.url);
       this.activeSockets.delete(endpoint.url);
       this.socketReason.delete(endpoint.url);
       const knownClientId = this.socketClientId.get(endpoint.url);
@@ -547,18 +618,11 @@ export class SendspinClientConnector {
       return;
     }
 
-    const delayMs = endpoint.reason === 'playback' ? 500 : 5_000;
-    const failureMeta = this.failures.get(endpoint.url);
-    const suppressedUntil = failureMeta?.suppressedUntil ?? null;
-    if (suppressedUntil && Date.now() < suppressedUntil) {
-      return;
-    }
+    // A suppressed endpoint is left alone until its suppression ends, not given up on.
+    const suppressedMs = (this.failures.get(endpoint.url)?.suppressedUntil ?? 0) - Date.now();
+    const delayMs = Math.max(endpoint.reason === 'playback' ? 500 : 5_000, suppressedMs);
     const timer = setTimeout(() => {
       this.retryTimers.delete(endpoint.url);
-      const failureMeta = this.failures.get(endpoint.url);
-      if (failureMeta?.suppressedUntil && Date.now() < failureMeta.suppressedUntil) {
-        return;
-      }
       this.connect(endpoint);
     }, delayMs);
     this.retryTimers.set(endpoint.url, timer);
@@ -740,6 +804,32 @@ export class SendspinClientConnector {
     return false;
   }
 
+  /**
+   * Which watched client a service is. A prefix counts as a match, since a service name often
+   * carries more than the id, but an exact name wins: with "kitchen" and "kitchen-2" both
+   * watched, the announcement of the second would otherwise be dialled as the first.
+   */
+  private findDesiredClient(service: MdnsServiceRecord): string | undefined {
+    const ids = [...this.desiredClientIds].filter((id) => this.serviceMatches(service, id));
+    return ids.find((id) => this.serviceIsExactly(service, id)) ?? ids[0];
+  }
+
+  /** Whether this service exactly names a different watched client than `clientId`. */
+  private belongsToAnother(service: MdnsServiceRecord, clientId: string): boolean {
+    return (
+      !this.serviceIsExactly(service, clientId) &&
+      [...this.desiredClientIds].some((id) => id !== clientId && this.serviceIsExactly(service, id)) &&
+      this.resolvedClientIds.get(clientId) === undefined
+    );
+  }
+
+  private serviceIsExactly(service: MdnsServiceRecord, clientId: string): boolean {
+    const id = clientId.toLowerCase();
+    return [service.name, service.host, ...(service.addresses || [])].some(
+      (value) => value?.toLowerCase() === id,
+    );
+  }
+
   private serviceMatches(service: MdnsServiceRecord, clientId: string): boolean {
     const id = clientId.toLowerCase();
     const values = [
@@ -835,14 +925,11 @@ export class SendspinClientConnector {
     }
     const endpoints = new Map<string, Endpoint>();
     for (const id of ids) {
-      const direct = this.shouldUseDirectDial(id) ? this.buildDirectEndpoint(id) : null;
-      if (direct) {
-        this.directEndpoints.set(id, direct.url);
-        endpoints.set(direct.url, direct);
-      }
-      for (const service of this.knownServices.values()) {
-        const endpoint = this.serviceMatches(service, id) ? this.toEndpoint(service, id) : null;
-        if (endpoint && !endpoints.has(endpoint.url)) {
+      for (const endpoint of this.endpointsFor(id)) {
+        if (endpoint.serviceName === 'direct' || endpoint.serviceName === 'configured-endpoint') {
+          this.directEndpoints.set(id, endpoint.url);
+        }
+        if (!endpoints.has(endpoint.url)) {
           endpoints.set(endpoint.url, endpoint);
         }
       }
@@ -851,6 +938,22 @@ export class SendspinClientConnector {
       this.lastAttempts.delete(endpoint.url);
       this.connect(endpoint);
     }
+  }
+
+  /** Every address known for a client: the configured one first, then what mDNS announced. */
+  private endpointsFor(clientId: string): Endpoint[] {
+    const direct = this.shouldUseDirectDial(clientId) ? this.buildDirectEndpoint(clientId) : null;
+    const endpoints = direct ? [direct] : [];
+    for (const service of this.knownServices.values()) {
+      const endpoint =
+        this.serviceMatches(service, clientId) && !this.belongsToAnother(service, clientId)
+          ? this.toEndpoint(service, clientId)
+          : null;
+      if (endpoint) {
+        endpoints.push(endpoint);
+      }
+    }
+    return endpoints;
   }
 
   private parseGoodbyeReason(reason: string): string | null {

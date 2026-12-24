@@ -4,7 +4,7 @@ import type { ConfigPort } from '@/ports/ConfigPort';
 import type { ContentManager } from '@/adapters/content/contentManager';
 import type { BrowsableService, ContentFolder, ContentFolderItem } from '@/ports/ContentTypes';
 import { decodeTrackUri } from '@/domain/media/trackIdentity';
-import { resolveItemKind } from '@/domain/media/contentKind';
+import { isContainerKind, resolveItemKind } from '@/domain/media/contentKind';
 import { audioOutputSettings, mp3BitrateToBps } from '@/ports/types/audioFormat';
 import {
   encodeContainerId,
@@ -26,6 +26,9 @@ const COLLECT_PAGE_SIZE = 50;
 
 /** Default ceiling on a single materialised directory (see collectChildren). */
 const DEFAULT_DIRECTORY_LIMIT = 1000;
+
+/** Listing names that are a kind rather than a title. */
+const GENERIC_CONTAINER_NAMES = new Set(['album', 'artist', 'playlist']);
 
 /** How long a service's probed collection entry points stay valid. */
 const ID3_PROBE_TTL_MS = 5 * 60 * 1000;
@@ -78,6 +81,8 @@ export type CollectedChildren = {
   truncated: boolean;
   /** Total the content layer reported, when it knew one. */
   total: number;
+  /** True when not even the first page could be read — an outage, not an empty folder. */
+  failed: boolean;
 };
 
 /**
@@ -179,6 +184,7 @@ export class SubsonicCatalog {
     const items: ContentFolderItem[] = [];
     let offset = 0;
     let total = 0;
+    let failed = false;
 
     while (items.length < cap) {
       const remaining = cap - items.length;
@@ -188,6 +194,9 @@ export class SubsonicCatalog {
         offset,
         Math.min(COLLECT_PAGE_SIZE, remaining),
       );
+      if (!folder && offset === 0) {
+        failed = true;
+      }
       const batch = folder?.items ?? [];
       if (typeof folder?.totalitems === 'number' && folder.totalitems > total) {
         total = folder.totalitems;
@@ -217,7 +226,68 @@ export class SubsonicCatalog {
         cap,
       });
     }
-    return { items, truncated, total: total || items.length };
+    return { items, truncated, total: total || items.length, failed };
+  }
+
+  /**
+   * A stretch of a folder longer than a provider's page limit.
+   *
+   * Asking for it in one call gets rejected upstream, so it is read in pages every
+   * provider accepts.
+   */
+  public async collectRange(
+    service: BrowsableService,
+    folderId: string,
+    offset: number,
+    count: number,
+  ): Promise<ContentFolderItem[]> {
+    const items: ContentFolderItem[] = [];
+    while (items.length < count) {
+      const limit = Math.min(COLLECT_PAGE_SIZE, count - items.length);
+      const folder = await this.page(service, folderId, offset + items.length, limit);
+      const batch = folder?.items ?? [];
+      items.push(...batch.slice(0, limit));
+      if (batch.length < limit) {
+        break;
+      }
+    }
+    return items;
+  }
+
+  /**
+   * A container's display name.
+   *
+   * Several providers cannot name a container from its listing and answer with the bare
+   * noun instead ("Album"); the content layer knows better from the row that led here.
+   */
+  public async containerTitle(service: BrowsableService, folderId: string): Promise<string> {
+    const folder = await this.page(service, folderId, 0, 1);
+    const own = folder?.name?.trim() || '';
+    const noun = own.toLowerCase();
+    if (own && !GENERIC_CONTAINER_NAMES.has(noun)) {
+      return own;
+    }
+    try {
+      const meta = folderId.includes(':')
+        ? await this.contentManager.resolveMetadata(folderId)
+        : null;
+      const harvested = meta?.title?.trim();
+      if (harvested) {
+        return harvested;
+      }
+      const first = folder?.items?.[0];
+      const derived = noun === 'album' ? first?.album : noun === 'artist' ? first?.artist : '';
+      if (derived?.trim()) {
+        return derived.trim();
+      }
+    } catch (error) {
+      this.log.debug('container title lookup failed', {
+        service: service.key,
+        folderId,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+    return own || service.title;
   }
 
   /**
@@ -253,7 +323,11 @@ export class SubsonicCatalog {
       }
     }
 
-    this.id3ProbeCache.set(service.key, { roots, expiresAt: now + ID3_PROBE_TTL_MS });
+    // A probe that came back with nothing says the service was unreachable, not that it has
+    // no collection; remembering it would blank the ID3 view for the whole TTL.
+    if (folder?.items?.length) {
+      this.id3ProbeCache.set(service.key, { roots, expiresAt: now + ID3_PROBE_TTL_MS });
+    }
     this.log.debug('probed id3 roots', { service: service.key, ...roots });
     return roots;
   }
@@ -307,7 +381,8 @@ export class SubsonicCatalog {
     // Playable here means both: something this server can stream, and something a
     // client should list as a song rather than browse into. An album carries an
     // audiopath too — "play the whole thing" — so the kind has to agree.
-    return resolveItemKind(item) === 'track' && !!item.audiopath;
+    // Stations and episodes are leaves too: listed as directories they open to nothing.
+    return !isContainerKind(resolveItemKind(item)) && !!item.audiopath;
   }
 
   /** The `<child>` shape shared by getMusicDirectory, search results and lists. */

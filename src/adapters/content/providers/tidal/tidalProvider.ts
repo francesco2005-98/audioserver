@@ -1,9 +1,11 @@
 import type { ContentFolder, ContentFolderItem, ContentServiceAccount, PlaylistEntry } from '@/ports/ContentTypes';
 import { createLogger } from '@/shared/logging/logger';
 import { DEFAULT_MIN_SEARCH_LIMIT } from '@/adapters/content/utils/searchLimits';
+import { renewTidalToken } from '@/adapters/content/providers/tidal/tidalTokenRenewal';
 import type { ContentProvider, ProviderSearchCategories, ProviderSearchResult } from '@/adapters/content/ContentProvider';
 
 const TIDAL_API_BASE = 'https://api.tidal.com/v1';
+const REQUEST_TIMEOUT_MS = 10_000;
 
 interface TidalProviderOptions {
   providerId: string;
@@ -22,7 +24,7 @@ export class TidalProvider implements ContentProvider {
   private readonly audiopathPrefix: string;
   private readonly log = createLogger('Content', 'Tidal');
   private readonly label: string;
-  private readonly accessToken?: string;
+  private accessToken?: string;
   private readonly countryCode: string;
 
   constructor(options: TidalProviderOptions) {
@@ -66,34 +68,40 @@ export class TidalProvider implements ContentProvider {
         return this.buildRootFolder(offset);
       case 'albumItem': {
         const result = await this.fetchAlbumTracks(normalized.id, limit || 50, offset);
+        if (!result) return null;
         return {
           id: folderId,
           name: 'Album',
           service: 'tidal',
           start: offset,
-          totalitems: typeof result.total === 'number' ? result.total : result.items.length,
+          totalitems: typeof result.total === 'number' ? result.total : offset + result.items.length,
+          totalKnown: typeof result.total === 'number',
           items: result.items,
         };
       }
       case 'artistItem': {
         const result = await this.fetchArtistAlbums(normalized.id, limit || 50, offset);
+        if (!result) return null;
         return {
           id: folderId,
           name: 'Artist',
           service: 'tidal',
           start: offset,
-          totalitems: typeof result.total === 'number' ? result.total : result.items.length,
+          totalitems: typeof result.total === 'number' ? result.total : offset + result.items.length,
+          totalKnown: typeof result.total === 'number',
           items: result.items,
         };
       }
       case 'playlistItem': {
         const result = await this.fetchPlaylistTracks(normalized.id, limit || 50, offset);
+        if (!result) return null;
         return {
           id: folderId,
           name: 'Playlist',
           service: 'tidal',
           start: offset,
-          totalitems: typeof result.total === 'number' ? result.total : result.items.length,
+          totalitems: typeof result.total === 'number' ? result.total : offset + result.items.length,
+          totalKnown: typeof result.total === 'number',
           items: result.items,
         };
       }
@@ -333,8 +341,22 @@ export class TidalProvider implements ContentProvider {
       if (!parsed.searchParams.has('countryCode')) {
         parsed.searchParams.set('countryCode', this.countryCode);
       }
-      const res = await fetch(parsed.toString(), { headers: this.buildHeaders() });
+      const attempt = (): Promise<Response> =>
+        fetch(parsed.toString(), {
+          headers: this.buildHeaders(),
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        });
+      const usedToken = this.accessToken;
+      let res = await attempt();
+      if (res.status === 401) {
+        const renewed = await renewTidalToken(this.providerId, usedToken);
+        if (renewed) {
+          this.accessToken = renewed;
+          res = await attempt();
+        }
+      }
       if (!res.ok) {
+        this.log.warn('tidal request rejected', { url, status: res.status });
         return null;
       }
       const data = (await res.json()) as T;
@@ -357,11 +379,12 @@ export class TidalProvider implements ContentProvider {
     albumId: string,
     limit: number,
     offset: number,
-  ): Promise<{ items: ContentFolderItem[]; total?: number }> {
+  ): Promise<{ items: ContentFolderItem[]; total?: number } | null> {
     const url = new URL(`${TIDAL_API_BASE}/albums/${encodeURIComponent(albumId)}/tracks`);
     url.searchParams.set('limit', String(limit));
     url.searchParams.set('offset', String(offset));
     const data = await this.fetchJson<any>(url.toString());
+    if (!data) return null;
     const items = Array.isArray(data?.items) ? data.items : [];
     return {
       items: items.map((track: any) => this.mapTrack(track)),
@@ -373,11 +396,12 @@ export class TidalProvider implements ContentProvider {
     artistId: string,
     limit: number,
     offset: number,
-  ): Promise<{ items: ContentFolderItem[]; total?: number }> {
+  ): Promise<{ items: ContentFolderItem[]; total?: number } | null> {
     const url = new URL(`${TIDAL_API_BASE}/artists/${encodeURIComponent(artistId)}/albums`);
     url.searchParams.set('limit', String(limit));
     url.searchParams.set('offset', String(offset));
     const data = await this.fetchJson<any>(url.toString());
+    if (!data) return null;
     const items = Array.isArray(data?.items) ? data.items : [];
     return {
       items: items.map((album: any) => this.mapAlbum(album)),
@@ -389,11 +413,12 @@ export class TidalProvider implements ContentProvider {
     playlistId: string,
     limit: number,
     offset: number,
-  ): Promise<{ items: ContentFolderItem[]; total?: number }> {
+  ): Promise<{ items: ContentFolderItem[]; total?: number } | null> {
     const url = new URL(`${TIDAL_API_BASE}/playlists/${encodeURIComponent(playlistId)}/tracks`);
     url.searchParams.set('limit', String(limit));
     url.searchParams.set('offset', String(offset));
     const data = await this.fetchJson<any>(url.toString());
+    if (!data) return null;
     const items = Array.isArray(data?.items) ? data.items : [];
     return {
       items: items.map((entry: any) => this.mapTrack(entry?.item ?? entry)),

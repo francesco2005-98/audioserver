@@ -1,5 +1,9 @@
 import http from 'node:http';
+import https from 'node:https';
+import type net from 'node:net';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { createDualProtocolServer } from '@/adapters/loxone/http/protocolDispatcher';
+import { loadOrGenerateSelfSignedTls } from '@/adapters/loxone/http/tlsContext';
 import type { Duplex } from 'node:stream';
 import { createLogger } from '@/shared/logging/logger';
 import type { HttpServerConfig } from '@/config/http';
@@ -21,6 +25,11 @@ import { AboutService } from '@/adapters/http/api/aboutService';
 import { BrowseService } from '@/adapters/http/api/browseService';
 import { DestinationService } from '@/adapters/http/api/destinationService';
 import { isLocalRequest } from '@/shared/utils/net';
+import {
+  handleConnectProxy,
+  matchesConnectProxy,
+  setConnectGatewayPort,
+} from '@/adapters/inputs/spotify/soloist/soloistConnectProxy';
 import type { StreamProxyRoute } from '@/shared/streamProxyRoute';
 import type { ZoneManagerFacade } from '@/application/zones/createZoneManager';
 import type { EnginePort } from '@/ports/EnginePort';
@@ -30,6 +39,7 @@ import type { BluetoothNowPlayingSink } from '@/adapters/http/audioserverClientA
 import type { StreamEvents } from '@/adapters/http/streams/streamEvents';
 import type { LoxoneCommandProcessor } from '@/adapters/loxone/http/commandProcessor';
 import type { ConnectionRegistry } from '@/adapters/loxone/ws/connectionRegistry';
+import { loxonePairingMonitor } from '@/adapters/loxone/pairingMonitor';
 import type { BrowserZoneRegistry } from '@/application/zones/browserZoneRegistry';
 import { connection as WebSocketConnection, server as WebSocketServer } from 'websocket';
 import type { LmsCliServer } from '@/adapters/outputs/squeezelite/lmsCliServer';
@@ -38,6 +48,9 @@ import type { SubsonicApi } from '@/adapters/subsonic/subsonicApi';
 import type { WebdavServer } from '@/adapters/webdav/webdavServer';
 import type { DlnaInputService } from '@/adapters/inputs/dlna/dlnaInputService';
 import type { DlnaLineInService } from '@/adapters/inputs/linein/dlnaLineInService';
+
+/** Uploaded alert sounds are the largest thing sent here; the same limit the Loxone port has. */
+const MAX_COMMAND_BODY_BYTES = 64 * 1024 * 1024;
 
 /**
  * What the streaming and websocket transports need: the engine, the ingest registries and the
@@ -98,7 +111,10 @@ export class HttpService {
   private readonly connectionRegistry: ConnectionRegistry;
   private readonly zoneManager: ZoneManagerFacade;
   private server?: http.Server;
-  private eventsWsServer?: WebSocketServer;
+  private httpsServer?: https.Server;
+  private listener?: net.Server;
+  /** Every open connection, upgraded ones included: Node forgets a socket once it is upgraded. */
+  private readonly sockets = new Set<net.Socket>();
 
   constructor(
     private readonly config: HttpServerConfig,
@@ -173,7 +189,7 @@ export class HttpService {
       return;
     }
 
-    this.server = http.createServer((req, res) => {
+    const requestListener = (req: IncomingMessage, res: ServerResponse): void => {
       this.handleRequest(req, res).catch((error) => {
         const message = error instanceof Error ? error.message : String(error);
         this.log.error('http request failed', { message });
@@ -184,7 +200,8 @@ export class HttpService {
           res.end();
         }
       });
-    });
+    };
+    this.server = http.createServer(requestListener);
 
     /*
      * Outlive the clients that poll us.
@@ -207,54 +224,108 @@ export class HttpService {
     // WebSocket endpoint that mirrors the Loxone audio_event broadcast on the
     // main HTTP port so the admin UI can subscribe to live zone state without
     // hitting the separate Loxone WS port (cross-origin).
-    this.eventsWsServer = new WebSocketServer({
-      httpServer: this.server,
-      autoAcceptConnections: false,
+    this.attachEventsSocket(this.server);
+
+    // HTTP and HTTPS share the port. Spotify only accepts an https redirect for a
+    // LAN address, and the self-signed certificate is enough for that one hop.
+    const listener = createDualProtocolServer(this.server, () => this.httpsServer ?? null);
+    this.listener = listener;
+    listener.on('connection', (socket) => {
+      this.sockets.add(socket);
+      socket.once('close', () => this.sockets.delete(socket));
     });
-    this.eventsWsServer.on('request', (request) => {
-      if (request.resourceURL.pathname !== '/audio/events') {
+    try {
+      await new Promise<void>((resolve, reject) => {
+        listener
+          .listen(this.config.port, this.config.host, () => {
+            setConnectGatewayPort(this.config.port);
+            this.log.info('http gateway listening', {
+              port: this.config.port,
+              host: this.config.host,
+            });
+            resolve();
+          })
+          .on('error', reject);
+      });
+    } catch (error) {
+      // Not running: a later start() has to try again rather than find a server and return.
+      this.listener = undefined;
+      this.server = undefined;
+      throw error;
+    }
+
+    // Generating a certificate takes a while on a small board. HTTP serves meanwhile.
+    const startHttps = (tls: Awaited<ReturnType<typeof loadOrGenerateSelfSignedTls>>): void => {
+      if (!tls || !this.server || this.listener !== listener) {
         return;
       }
-      const connection = request.accept(null, request.origin);
-      this.handleEventsConnection(connection);
-    });
-
-    await new Promise<void>((resolve, reject) => {
-      this.server!
-        .listen(this.config.port, this.config.host, () => {
-          this.log.info('http gateway listening', {
-            port: this.config.port,
-            host: this.config.host,
-          });
-          resolve();
-        })
-        .on('error', reject);
-    });
+      const httpsServer = https.createServer({ cert: tls.cert, key: tls.key }, requestListener);
+      httpsServer.keepAliveTimeout = 65_000;
+      httpsServer.headersTimeout = 70_000;
+      httpsServer.on('upgrade', (req, socket, head) => {
+        this.handleUpgrade(req, socket, head);
+      });
+      this.attachEventsSocket(httpsServer as unknown as http.Server);
+      this.httpsServer = httpsServer;
+      this.log.info('https gateway ready', { port: this.config.port });
+    };
+    void loadOrGenerateSelfSignedTls()
+      .then(startHttps)
+      .catch((error) => {
+        this.log.warn('https gateway unavailable; serving http only', {
+          message: error instanceof Error ? error.message : String(error),
+        });
+      });
   }
 
   public async stop(): Promise<void> {
+    const listener = this.listener;
+    const server = this.server;
+    const httpsServer = this.httpsServer;
+    this.listener = undefined;
+    this.server = undefined;
+    this.httpsServer = undefined;
     await new Promise<void>((resolve) => {
-      if (!this.server) {
+      if (!listener) {
         resolve();
         return;
       }
-      const server = this.server;
-      this.server = undefined;
-      server.close(() => resolve());
+      listener.close(() => resolve());
       // Force-drop keep-alive and /audio/events WebSocket connections so close()
       // resolves promptly instead of waiting on idle clients. Without this a soft
       // restart triggered over HTTP would stall on the caller's own still-open
       // socket (and any admin UI events stream); clients simply reconnect after.
-      server.closeAllConnections?.();
+      server?.closeAllConnections?.();
+      httpsServer?.closeAllConnections?.();
+      // That leaves out upgraded sockets and ones that have not sent a byte yet, and close()
+      // waits for those as well.
+      for (const socket of this.sockets) {
+        socket.destroy();
+      }
     });
+    server?.close();
+    httpsServer?.close();
     this.sendspin.close();
-    this.snapcast.close();
+    // Not the Snapcast core: it outlives this service, and once closed it refuses every further
+    // WebSocket. Its clients are gone with their sockets.
   }
 
   /** Attach or detach the Loxone command engine at runtime. With it attached, the
    *  shared :7090 gateway accepts /audio/... commands; with null it rejects them. */
   public setLoxoneProcessor(processor: LoxoneCommandProcessor | null): void {
     this.loxoneProcessor = processor;
+  }
+
+  private attachEventsSocket(server: http.Server): WebSocketServer {
+    const wsServer = new WebSocketServer({ httpServer: server, autoAcceptConnections: false });
+    wsServer.on('request', (request) => {
+      if (request.resourceURL.pathname !== '/audio/events') {
+        return;
+      }
+      const connection = request.accept(null, request.origin);
+      this.handleEventsConnection(connection);
+    });
+    return wsServer;
   }
 
   private handleEventsConnection(connection: WebSocketConnection): void {
@@ -286,8 +357,15 @@ export class HttpService {
       res.end(JSON.stringify({ error: 'loxone-disabled' }));
       return;
     }
+    loxonePairingMonitor.command('gateway', req.socket.remoteAddress ?? null, command);
     try {
       const body = await this.readRequestBody(req);
+      if (body === null) {
+        // Closed, because the rest of the body is still on its way.
+        res.writeHead(413, { 'Content-Type': 'application/json', Connection: 'close' });
+        res.end(JSON.stringify({ error: 'payload-too-large' }), () => req.destroy());
+        return;
+      }
       const response = await this.loxoneProcessor.execute(command, body);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(response);
@@ -301,22 +379,50 @@ export class HttpService {
     }
   }
 
-  private async readRequestBody(req: IncomingMessage): Promise<Buffer | undefined> {
-    if (req.method === 'GET' || req.method === 'HEAD') return undefined;
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    }
-    return chunks.length > 0 ? Buffer.concat(chunks) : undefined;
+  /** The request's body, undefined without one, or null when it is larger than allowed. */
+  private readRequestBody(req: IncomingMessage): Promise<Buffer | null | undefined> {
+    if (req.method === 'GET' || req.method === 'HEAD') return Promise.resolve(undefined);
+    return new Promise((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      const onData = (chunk: Buffer): void => {
+        size += chunk.length;
+        if (size > MAX_COMMAND_BODY_BYTES) {
+          req.off('data', onData);
+          req.pause();
+          resolve(null);
+          return;
+        }
+        chunks.push(chunk);
+      };
+      req.on('data', onData);
+      req.once('end', () => resolve(chunks.length > 0 ? Buffer.concat(chunks) : undefined));
+      req.once('error', reject);
+      req.once('close', () => reject(new Error('request aborted')));
+    });
   }
 
   private async handleRequest(
     req: IncomingMessage,
     res: ServerResponse,
   ): Promise<void> {
-    this.applyCors(res);
-
     const pathname = this.normalizePath(req.url ?? '/');
+
+    this.applyCors(res, pathname);
+
+    // The admin screen's own polling and assets would bury what Loxone Config sends.
+    if (
+      loxonePairingMonitor.capturing &&
+      !pathname.startsWith('/audio/') &&
+      !this.adminApi.matches(pathname) &&
+      !/^\/(admin|player|assets|favicon|events)/.test(pathname)
+    ) {
+      loxonePairingMonitor.record(
+        'gateway',
+        req.socket.remoteAddress ?? null,
+        `${req.method ?? 'GET'} ${req.url ?? '/'} ua=${req.headers['user-agent'] ?? '-'}`,
+      );
+    }
 
     // WebDAV owns its own OPTIONS: clients read the DAV/Allow headers from it to
     // decide the mount is writable, and a bare 204 reads as "not a WebDAV share".
@@ -344,6 +450,11 @@ export class HttpService {
 
     if (pathname === '/jsonrpc.js') {
       await this.lmsCli.handleJsonRpcRequest(req, res);
+      return;
+    }
+
+    if (matchesConnectProxy(pathname)) {
+      handleConnectProxy(req, res, pathname);
       return;
     }
 
@@ -489,13 +600,24 @@ export class HttpService {
     socket.destroy();
   }
 
-  private applyCors(res: ServerResponse): void {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader(
-      'Access-Control-Allow-Methods',
-      'GET,POST,PUT,PATCH,DELETE,OPTIONS',
-    );
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  private applyCors(res: ServerResponse, pathname: string): void {
+    // The Loxone command dialect (`/audio/...`) runs unauthenticated on this shared gateway so
+    // LAN devices and the Miniserver can reach it. Those clients are not browsers and do not read
+    // CORS, whereas a wildcard `Access-Control-Allow-Origin` here would let any web page a user
+    // visits read command responses — including `audio/cfg/diagnosis` — cross-origin. The admin UI
+    // drives these same routes same-origin, which needs no CORS, so the wildcard is withheld for
+    // this surface and kept for the API/admin routes that peer-switching legitimately uses.
+    if (!(pathname === '/audio' || pathname.startsWith('/audio/'))) {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader(
+        'Access-Control-Allow-Methods',
+        'GET,POST,PUT,PATCH,DELETE,OPTIONS',
+      );
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, X-Audioserver-Client-Id, If-None-Match',
+      );
+    }
     res.setHeader('Cache-Control', 'no-cache');
   }
 

@@ -138,6 +138,8 @@ export type SendspinMetadataProgress = NonNullable<SendspinMetadataPayload['prog
 export interface SendspinOutputOptions {
   onMetadata?: (payload: SendspinMetadataPayload) => void;
   ignoreVolumeUpdates?: boolean;
+  /** Brings up a client that has to be launched first (a Cast receiver); see `ensureClientReady`. */
+  ensureClientReady?: () => Promise<void> | void;
 }
 
 const cloneMetadataPayload = (payload: SendspinMetadataPayload): SendspinMetadataPayload => ({
@@ -191,6 +193,11 @@ export const SENDSPIN_OUTPUT_DEFINITION: OutputConfigDefinition = {
     },
   ],
 };
+
+interface StreamStartOptions {
+  preserveAnchor?: boolean;
+  formatOverride?: Partial<SendspinFormat>;
+}
 
 /** Sendspin ZoneOutput implementation: streams audio/state to a Sendspin client. */
 export class SendspinOutput implements ZoneOutput {
@@ -249,6 +256,12 @@ export class SendspinOutput implements ZoneOutput {
   private lastChunkWallUs: number | null = null;
   private lastRestartMs = 0;
   private streamStarting = false;
+  /** A start asked for while another was still probing its source; run once that one is through. */
+  private queuedStart: StreamStartOptions | null = null;
+  /** Bumped by every play, pause, stop and dispose, so an awaited start knows it was overtaken. */
+  private transportEpoch = 0;
+  /** Bumped per artwork send: a slow cover must not overwrite the one of the next track. */
+  private artworkToken = 0;
   private negotiatedFormat: SendspinFormat = {
     codec: AudioCodec.PCM,
     sampleRate: audioOutputSettings.sampleRate,
@@ -434,6 +447,8 @@ export class SendspinOutput implements ZoneOutput {
         this.clientState = null;
         this.reactedClientState = null;
         this.externalSourceActive = false;
+        // A new session starts out `stopped`, whatever the previous one was last told.
+        this.lastSentPlaybackState = null;
         // Reconnect (e.g. Connect churn on track change) seeds the stream default,
         // but if the client already negotiated a real format keep that. After a lox
         // restart the in-memory value is gone, so fall back to the per-client format
@@ -445,6 +460,7 @@ export class SendspinOutput implements ZoneOutput {
           this.lastClientNegotiatedFormat ?? this.normalizeFormat(sendspinSession.getStreamFormat());
         if (!this.isOwner()) {
           // Avoid multiple zones fighting over the same Sendspin client.
+          this.rejoinGroupStream();
           return;
         }
         // If there is an active audio session, reflect that state immediately.
@@ -570,8 +586,10 @@ export class SendspinOutput implements ZoneOutput {
     //
     // On the next tick rather than now: the hook starts a stream when the room is already playing,
     // and construction has satellites and group registration still to do.
-    const existing = sendspinCore.getSessionByClientId(this.clientId);
-    if (existing) {
+    const adoptExisting = (existing: SendspinSession | null | undefined): void => {
+      if (!existing) {
+        return;
+      }
       queueMicrotask(() => {
         // Disposed before the tick came round: hooks are unregistered and this output is nobody's
         // speaker any more.
@@ -584,7 +602,8 @@ export class SendspinOutput implements ZoneOutput {
         });
         hooks.onIdentified(existing);
       });
-    }
+    };
+    adoptExisting(sendspinCore.getSessionByClientId(this.clientId));
     // Push the static-delay to any already-connected session right away. onIdentified
     // only fires on a fresh handshake, so without this the value would only land after
     // the client reconnects.
@@ -595,6 +614,8 @@ export class SendspinOutput implements ZoneOutput {
         return;
       }
       this.resolvedHooksStop = this.ports.sendspinHooks.register(resolvedClientId, hooks);
+      // Already identified when the id came from a connection that outlived the previous output.
+      adoptExisting(sendspinCore.getSessionByClientId(resolvedClientId));
     });
     this.satellites = (config.satellites ?? []).map((satellite) => {
       const sender = new SendspinClientSender(
@@ -618,6 +639,48 @@ export class SendspinOutput implements ZoneOutput {
       });
       return sender;
     });
+  }
+
+  /**
+   * This zone's client came (back) while the zone plays along in another zone's group.
+   *
+   * The leader mirrors its frames to every connected member, but announces the stream only when
+   * it starts or when the membership changes. A member that reconnects mid-track, or is only
+   * launched now, was therefore sent audio for a stream it had never been told about and stayed
+   * silent until the next track.
+   */
+  private rejoinGroupStream(): void {
+    const group = this.ports.groupTracker.getGroupByZone(this.zoneId);
+    if (!group || group.leader === this.zoneId || this.ownedByAnotherZone()) {
+      return;
+    }
+    const leader = sendspinOutputsByZoneId.get(group.leader);
+    const format = leader?.currentStreamStartParams();
+    if (!leader || !format || leader.playbackState !== 'playing' || !leader.isOwner()) {
+      return;
+    }
+    const clientId = this.activeClientId();
+    this.sendStaticDelay();
+    this.primary.sendStreamStart(format);
+    const metadata = leader.buildMetadataPayload(leader.ports.audioManager.getSession(leader.zoneId));
+    if (metadata) {
+      sendspinCore.setClientMetadata(clientId, metadata);
+    }
+    for (const frame of leader.getFutureFrames(150)) {
+      sendspinCore.sendPcmFrameToClient(clientId, frame);
+    }
+    const { groupId, groupName } = leader.getGroupInfo();
+    sendspinCore.setClientPlaybackState(clientId, PlaybackStateType.PLAYING, groupId, groupName);
+    this.log.info('Sendspin client rejoined the running group stream', {
+      zoneId: this.zoneId,
+      clientId,
+      leaderZoneId: group.leader,
+    });
+  }
+
+  /** Bring up a latent client; the group controller asks for members that are not connected. */
+  public async ensureClientReady(): Promise<void> {
+    await this.options.ensureClientReady?.();
   }
 
   /** Snapshot of the current stream format for a satellite late-join, or null if idle. */
@@ -930,6 +993,7 @@ export class SendspinOutput implements ZoneOutput {
       this.log.warn('Sendspin output skipped; no playback source', { zoneId: this.zoneId });
       return;
     }
+    const epoch = (this.transportEpoch += 1);
     this.claimOwnership();
     this.ports.sendspinConnector.requestPlaybackPriority(this.activeClientId());
     this.log.info('Sendspin play', {
@@ -953,6 +1017,10 @@ export class SendspinOutput implements ZoneOutput {
       this.resumeGate = null;
     }
     await this.startStream();
+    // A pause or stop that arrived while the source was being probed has the last word.
+    if (epoch !== this.transportEpoch) {
+      return;
+    }
     this.pushPlaybackState('playing');
   }
 
@@ -963,6 +1031,7 @@ export class SendspinOutput implements ZoneOutput {
       zoneName: this.zoneName,
       clientId: this.clientId,
     });
+    this.transportEpoch += 1;
     this.paused = true;
     this.sendProgressUpdate();
     this.pushPlaybackState('paused');
@@ -1001,6 +1070,7 @@ export class SendspinOutput implements ZoneOutput {
       clientId: this.clientId,
     });
     if (this.currentStream && this.paused) {
+      const epoch = (this.transportEpoch += 1);
       this.paused = false;
       if (this.resumeGateResolve) {
         this.resumeGateResolve();
@@ -1012,6 +1082,9 @@ export class SendspinOutput implements ZoneOutput {
       // and restart it (fresh anchor) — releasing the gate alone would feed frames the
       // client no longer has an open stream for.
       await this.startStream({ preserveAnchor: false });
+      if (epoch !== this.transportEpoch) {
+        return;
+      }
       this.pushPlaybackState('playing');
       return;
     }
@@ -1201,15 +1274,9 @@ export class SendspinOutput implements ZoneOutput {
           break;
         }
         if (typeof command.mute === 'boolean') {
-          if (command.mute) {
-            this.ports.zoneManager.handleCommand(this.zoneId, 'volume_set', '0');
-          } else {
-            this.ports.zoneManager.handleCommand(
-              this.zoneId,
-              'volume_set',
-              String(this.lastKnownVolume),
-            );
-          }
+          // The zone's own mute keeps the level to come back to. Muting through `volume_set 0`
+          // came back here as the zone volume, so the unmute that followed restored 0.
+          this.ports.zoneManager.handleCommand(this.zoneId, 'mute', command.mute ? '1' : '0');
         }
         break;
       case 'repeat_off':
@@ -1247,10 +1314,23 @@ export class SendspinOutput implements ZoneOutput {
 
   /** Where playback currently stands, in ms — the anchor a relative seek moves from. */
   private currentPositionMs(): number {
-    const session = this.ports.audioManager.getSession(this.zoneId);
+    return Math.round(this.elapsedSeconds(this.ports.audioManager.getSession(this.zoneId)) * 1000);
+  }
+
+  /**
+   * How far into the track the session is.
+   *
+   * `startedAt` already lies back by the offset the session started or resumed at, so the clock
+   * alone gives the position; adding `elapsed` on top counted that offset twice.
+   */
+  private elapsedSeconds(session: PlaybackSession | null | undefined): number {
     const zoneState = this.ports.zoneManager.getZoneState(this.zoneId);
-    const seconds = session?.elapsed ?? zoneState?.time ?? 0;
-    return Math.max(0, Math.round(seconds * 1000));
+    const stored = session?.elapsed ?? zoneState?.time ?? 0;
+    const seconds =
+      session?.state === 'playing' && session.startedAt
+        ? Math.max(stored, (Date.now() - session.startedAt) / 1000)
+        : stored;
+    return Number.isFinite(seconds) ? Math.max(0, seconds) : 0;
   }
 
   /**
@@ -1347,6 +1427,7 @@ export class SendspinOutput implements ZoneOutput {
       zoneName: this.zoneName,
       clientId: this.clientId,
     });
+    this.transportEpoch += 1;
     this.teardown();
     if (this.isOwner()) {
       this.sendStopMetadata();
@@ -1361,10 +1442,18 @@ export class SendspinOutput implements ZoneOutput {
       return;
     }
     this.sendMetadata(current);
+    // A radio station changes its cover within one stream; the image is not part of the metadata.
+    const coverUrl = current.metadata?.coverurl ?? current.stream?.coverUrl ?? null;
+    if (coverUrl && coverUrl !== this.currentCoverUrl && this.isOwner() && this.clientConnected) {
+      this.currentCoverUrl = coverUrl;
+      void this.fetchAndSendArtwork(current);
+    }
   }
 
   /** Dispose output resources and unregister hooks. */
   public async dispose(): Promise<void> {
+    this.transportEpoch += 1;
+    this.artworkToken += 1;
     this.teardown();
     if (this.hooksStop) {
       this.hooksStop();
@@ -1388,7 +1477,9 @@ export class SendspinOutput implements ZoneOutput {
     if (this.isOwner()) {
       this.releaseOwnership();
     }
-    sendspinOutputsByZoneId.delete(this.zoneId);
+    if (sendspinOutputsByZoneId.get(this.zoneId) === this) {
+      sendspinOutputsByZoneId.delete(this.zoneId);
+    }
   }
 
   /**
@@ -1414,12 +1505,7 @@ export class SendspinOutput implements ZoneOutput {
     return preferred;
   }
 
-  private async startStream(
-    options: {
-      preserveAnchor?: boolean;
-      formatOverride?: Partial<SendspinFormat>;
-    } = {},
-  ): Promise<void> {
+  private async startStream(options: StreamStartOptions = {}): Promise<void> {
     if (!this.isOwner()) {
       return;
     }
@@ -1431,7 +1517,10 @@ export class SendspinOutput implements ZoneOutput {
       return;
     }
     if (this.streamStarting) {
-      this.log.debug('Sendspin stream start skipped; already starting', { zoneId: this.zoneId });
+      // The start in flight read its source before this request; a track change in that window
+      // would otherwise come up with the previous track.
+      this.log.debug('Sendspin stream start queued; already starting', { zoneId: this.zoneId });
+      this.queuedStart = options;
       return;
     }
     let token = this.streamToken;
@@ -1456,6 +1545,15 @@ export class SendspinOutput implements ZoneOutput {
       // win — the client asked for that format specifically, so we must not second-guess it.
       if (!requested) {
         chosenFormat = await this.applyBitPerfectFormat(chosenFormat, current.playbackSource);
+        // Probing can take a while; a stop, a disconnect or a newer start may have come in.
+        if (
+          token !== this.streamToken ||
+          this.queuedStart ||
+          !this.isOwner() ||
+          !this.clientConnected
+        ) {
+          return;
+        }
       }
       this.negotiatedFormat = chosenFormat;
       // A group leader streams PCM so every member can decode the shared audio
@@ -1901,12 +1999,14 @@ export class SendspinOutput implements ZoneOutput {
           return;
         }
         if (this.nextFrameTimestampUs === null) {
-          this.playStartUs = serverNowUs() + this.anchorLeadUs;
+          // The target lead, not the bare anchor: the client plays a frame its static delay
+          // ahead of the timestamp, so a delay above the anchor made the first frames late.
+          this.playStartUs = serverNowUs() + this.targetLeadUs;
           this.nextFrameTimestampUs = this.playStartUs;
           this.wallClockAnchorUs = serverNowUs();
           this.log.debug('Sendspin anchor set', {
             zoneId: this.zoneId,
-            leadMs: Math.round(this.anchorLeadUs / 1000),
+            leadMs: Math.round(this.targetLeadUs / 1000),
             sampleRate,
           });
         }
@@ -2133,6 +2233,11 @@ export class SendspinOutput implements ZoneOutput {
       this.currentStream = pcmStream;
     } finally {
       this.streamStarting = false;
+      const queued = this.queuedStart;
+      if (queued) {
+        this.queuedStart = null;
+        await this.startStream(queued);
+      }
     }
   }
 
@@ -2140,6 +2245,7 @@ export class SendspinOutput implements ZoneOutput {
     const preserveAnchor = options.preserveAnchor === true;
     if (options.invalidateToken !== false) {
       this.streamToken += 1;
+      this.queuedStart = null;
     }
     if (this.restartTimer) {
       clearTimeout(this.restartTimer);
@@ -2179,7 +2285,10 @@ export class SendspinOutput implements ZoneOutput {
     this.stopProgressUpdates();
     // Notify client to clear/end only when we are really stopping; skip during keep-alive restarts.
     if (!preserveAnchor) {
-      this.primary.endStream();
+      // A client shared with another zone may be playing that zone's stream by now.
+      if (!this.ownedByAnotherZone()) {
+        this.primary.endStream();
+      }
       this.ports.sendspinGroup.notifyStreamEnd(this.zoneId);
       this.forEachConnectedSatellite((satellite) => satellite.endStream());
       this.lastStreamSignature = null;
@@ -2310,7 +2419,7 @@ export class SendspinOutput implements ZoneOutput {
     const controllerState: ControllerStatePayload = {
       supported_commands: supportedCommands,
       volume: vol,
-      muted: false,
+      muted: zoneState?.muted === true,
       repeat: resolveRepeatMode(zoneState?.plrepeat),
       shuffle: zoneState?.plshuffle === 1,
       ...(seekMaxMs !== null ? { seek_max_ms: seekMaxMs } : {}),
@@ -2341,11 +2450,7 @@ export class SendspinOutput implements ZoneOutput {
   private sendProgressUpdate(): void {
     const session = this.ports.audioManager.getSession(this.zoneId);
     const zoneState = this.ports.zoneManager.getZoneState(this.zoneId);
-    const now = Date.now();
-    const baseElapsed =
-      session && session.state === 'playing' && session.startedAt
-        ? session.elapsed + (now - session.startedAt) / 1000
-        : session?.elapsed ?? zoneState?.time ?? 0;
+    const baseElapsed = this.elapsedSeconds(session);
     const durationSec =
       session?.duration ??
       session?.metadata?.duration ??
@@ -2519,6 +2624,10 @@ export class SendspinOutput implements ZoneOutput {
       }
     }
     sendspinClientOwners.set(this.clientId, this.zoneId);
+    // What this zone last told the client is void once another zone, or nobody, had it in between.
+    if (this.lastSentPlaybackState) {
+      this.lastSentPlaybackState = 'stopped';
+    }
   }
 
   private releaseOwnership(): void {
@@ -2586,7 +2695,7 @@ export class SendspinOutput implements ZoneOutput {
       shuffle: shuffleMode,
       repeat: repeatMode,
       progress: {
-        track_progress: trackProgressMs ?? 0,
+        track_progress: trackProgressMs ?? Math.floor(this.elapsedSeconds(session) * 1000),
         track_duration: durationMs ?? 0,
         playback_speed: playbackSpeed ?? (this.playbackState === 'playing' ? 1000 : 0),
       },
@@ -2753,6 +2862,7 @@ export class SendspinOutput implements ZoneOutput {
 
   private async fetchAndSendArtwork(session?: { metadata?: PlaybackSession['metadata']; stream?: PlaybackSession['stream'] }): Promise<void> {
     const clientId = this.activeClientId();
+    const token = (this.artworkToken += 1);
     const preferredChannels: ArtworkChannel[] =
       sendspinCore.getArtworkChannels(clientId) ??
       [
@@ -2794,6 +2904,9 @@ export class SendspinOutput implements ZoneOutput {
       // and decode are shared with the zone's palette, so the cover is downloaded
       // once no matter which of the two asks first.
       const artwork = await artworkService.getImage(coverUrl);
+      if (token !== this.artworkToken) {
+        return;
+      }
       if (!artwork) {
         clearAll();
         return;
@@ -2806,6 +2919,9 @@ export class SendspinOutput implements ZoneOutput {
           continue;
         }
         const encoded = await this.encodeArtwork(source, channel);
+        if (token !== this.artworkToken) {
+          return;
+        }
         sendspinCore.sendArtwork(clientId, idx as 0 | 1 | 2 | 3, encoded);
       }
       // color@v1: push the palette derived from the same artwork so display

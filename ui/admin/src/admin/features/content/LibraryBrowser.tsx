@@ -55,6 +55,8 @@ export default function LibraryBrowser({
   const [truncated, setTruncated] = React.useState(false);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
+  // Apart from the listing's own error, which every refetch clears — and a delete ends in one.
+  const [deleteError, setDeleteError] = React.useState<string | null>(null);
   const [selected, setSelected] = React.useState<Set<string>>(new Set());
   const [busy, setBusy] = React.useState(false);
   const [localRefresh, setLocalRefresh] = React.useState(0);
@@ -68,12 +70,17 @@ export default function LibraryBrowser({
     return () => window.clearTimeout(handle);
   }, [rawQuery]);
 
-  // Switching tab or share invalidates both the page and the selection, since
-  // ids from one listing mean nothing in another.
+  // Switching tab or share starts over at the first page.
   React.useEffect(() => {
     setPage(0);
-    setSelected(new Set());
   }, [kind, storageId]);
+
+  // Ids from one listing mean nothing in another, and deleting only knows the rows on screen: a
+  // selection carried over to another page or search would be counted and then not deleted.
+  React.useEffect(() => {
+    setSelected(new Set());
+    setDeleteError(null);
+  }, [kind, storageId, query, page]);
 
   React.useEffect(() => {
     let cancelled = false;
@@ -141,7 +148,7 @@ export default function LibraryBrowser({
     if (!ok) return;
 
     setBusy(true);
-    setError(null);
+    setDeleteError(null);
     let failed = 0;
     for (const item of targets) {
       try {
@@ -154,9 +161,9 @@ export default function LibraryBrowser({
     }
     setBusy(false);
     setSelected(new Set());
-    if (failed > 0) setError(t('content.library.browser.deleteFailed', { count: failed }));
+    if (failed > 0) setDeleteError(t('content.library.browser.deleteFailed', { count: failed }));
     // Deleting shifts everything after it; step back if the page is now past the end.
-    if (page > 0 && targets.length >= items.length) setPage((p) => Math.max(0, p - 1));
+    if (page > 0 && failed === 0 && targets.length >= items.length) setPage((p) => Math.max(0, p - 1));
     else setLocalRefresh((v) => v + 1);
     onMutated?.();
   };
@@ -217,6 +224,7 @@ export default function LibraryBrowser({
         </div>
       ) : null}
 
+      {deleteError ? <div className="library-browser__error">{deleteError}</div> : null}
       {error ? <div className="library-browser__error">{error}</div> : null}
 
       {loading ? (

@@ -176,7 +176,14 @@ async function searchSsdp(options) {
     });
     await new Promise((resolve, reject) => {
         socket.once('error', reject);
-        socket.bind(() => resolve());
+        socket.bind(() => {
+            socket.removeListener('error', reject);
+            resolve();
+        });
+    });
+    // A host that does not resolve fails every send, and each one surfaces here.
+    socket.on('error', (error) => {
+        log?.debug?.('ssdp search socket error', { message: error.message });
     });
     const requests = SEARCH_TARGETS.map((target) => buildSearchRequest(mx, target));
     const hostFilter = options.host?.trim();

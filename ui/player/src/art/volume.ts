@@ -64,6 +64,14 @@ export function useVolumeControl(zone: ApiZoneState | null): VolumeControl {
     value,
     pct: `${max > 0 ? (value / max) * 100 : 0}%`,
     active,
-    onPointerDownH: horizontalDrag(write, () => setActive(true), end),
+    onPointerDownH: horizontalDrag(
+      write,
+      () => {
+        // The last gesture's settle must not take the thumb away from this one.
+        clearTimeout(settle.current);
+        setActive(true);
+      },
+      end,
+    ),
   };
 }

@@ -36,7 +36,7 @@ import {
   stripM3u8Attribute,
   isHlsUrl,
 } from './appleMusicHls';
-import { getShippedDeveloperToken, buildBaseHeaders, scrapeBearerToken, describeFetchError } from './appleMusicAuth';
+import { getShippedDeveloperToken, usableDeveloperToken, buildBaseHeaders, scrapeBearerToken, describeFetchError } from './appleMusicAuth';
 import { gunzipSync } from 'zlib';
 import { Agent } from 'undici';
 import { type IncomingMessage, type ServerResponse } from 'node:http';
@@ -49,6 +49,8 @@ const APPLE_MUSIC_API_BASE = 'https://amp-api.music.apple.com/v1';
 const WEBPLAYBACK_URL = 'https://play.music.apple.com/WebObjects/MZPlay.woa/wa/webPlayback';
 
 const BEARER_TOKEN_TTL_MS = 30 * 60 * 1000;
+/** Ceiling for API, playlist and license requests. The audio itself is not subject to it. */
+const REQUEST_TIMEOUT_MS = 15_000;
 
 /**
  * Apple Music's web-playback tier serves AAC-LC 44.1 kHz stereo for every asset
@@ -151,6 +153,8 @@ export class AppleMusicStreamService {
   public configureFromConfig(): void {
     this.bridgesByProvider.clear();
     this.bridgesById.clear();
+    // The same bridge can have been signed in to another account since.
+    this.storefrontByBridge.clear();
     const bridges = this.configPort.getConfig().content?.streamingServices ?? [];
     const appleBridges = bridges.filter((b) => (b.provider || '').toLowerCase() === 'applemusic');
     const single = appleBridges.length <= 1;
@@ -352,7 +356,12 @@ export class AppleMusicStreamService {
     const maxAttempts = 2;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       try {
-        const res = await fetch(WEBPLAYBACK_URL, { method: 'POST', headers, body });
+        const res = await fetch(WEBPLAYBACK_URL, {
+          method: 'POST',
+          headers,
+          body,
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        });
 
         if (!res.ok) {
           const text = await safeReadText(res, '', {
@@ -630,6 +639,7 @@ export class AppleMusicStreamService {
         method: 'POST',
         headers: licenseHeaders,
         body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
 
       if (!licenseRes.ok) {
@@ -904,6 +914,10 @@ export class AppleMusicStreamService {
       return;
     }
 
+    // Sessions are pruned by age. ffmpeg fetches an HLS track segment by segment, so one that is
+    // still being read has to count as recent, or a long mix loses its session halfway through.
+    session.createdAt = Date.now();
+
     if (resource === 'playlist.m3u8') {
       const playlist = await this.getProxyPlaylist(session);
       if (!playlist) {
@@ -1062,6 +1076,10 @@ export class AppleMusicStreamService {
     res.on('close', cleanup);
     res.on('finish', cleanup);
     try {
+      // TTFB guard, from the request on: an upstream that accepts the connection and then says
+      // nothing would otherwise hold ffmpeg for undici's five minutes.
+      ttfbTimer = setTimeout(() => controller.abort(), 30_000);
+      ttfbTimer.unref();
       const upstreamHeaders = sanitizeProxyHeaders(targetUrl, headers);
       const response = await fetch(
         targetUrl,
@@ -1095,9 +1113,6 @@ export class AppleMusicStreamService {
       });
       res.writeHead(200, { 'Content-Type': contentType });
       const stream = Readable.fromWeb(response.body as unknown as Parameters<typeof Readable.fromWeb>[0]);
-      // TTFB guard: abort if the upstream body never yields any bytes.
-      ttfbTimer = setTimeout(() => controller.abort(), 30_000);
-      ttfbTimer.unref();
       stream.once('data', bumpFirstByte);
       stream.on('end', cleanup);
       stream.on('close', cleanup);
@@ -1241,7 +1256,7 @@ export class AppleMusicStreamService {
   private async fetchResilient(url: string, init?: RequestInit, maxAttempts = 2): Promise<Response | null> {
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       try {
-        const res = await fetch(url, init);
+        const res = await fetch(url, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
         if (res.ok) return res;
         if ((res.status === 429 || res.status >= 500) && attempt < maxAttempts - 1) {
           await sleep(500 * 2 ** attempt);
@@ -1434,7 +1449,7 @@ export class AppleMusicStreamService {
 
   private async buildAuthHeaders(bridge: StreamingServiceConfig): Promise<Record<string, string>> {
     const headers = buildBaseHeaders(bridge.userToken);
-    let bearer: string | null = bridge.developerToken ?? getShippedDeveloperToken();
+    let bearer: string | null = usableDeveloperToken(bridge.developerToken) ?? getShippedDeveloperToken();
     if (!bearer && bridge.userToken) bearer = await this.ensureBearerToken(bridge);
     if (bearer) headers.authorization = `Bearer ${bearer}`;
     return headers;

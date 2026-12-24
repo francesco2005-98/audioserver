@@ -35,7 +35,7 @@ export class SsdpAdvertiser {
         }
         this.devices.delete(udn);
         if (this.running) {
-            this.sendByebyeFor(device);
+            void this.sendByebyeFor(device);
         }
     }
     hasDevices() {
@@ -108,7 +108,7 @@ export class SsdpAdvertiser {
             this.timer = undefined;
         }
         try {
-            this.sendByebye();
+            await this.sendByebye();
         }
         catch {
             /* best effort */
@@ -160,17 +160,16 @@ export class SsdpAdvertiser {
             socket.send(buf, 0, buf.length, SSDP_PORT, SSDP_ADDRESS);
         }
     }
-    sendByebye() {
-        for (const device of this.devices.values()) {
-            this.sendByebyeFor(device);
-        }
+    /** Settles once the datagrams are out: closing the socket first discards them. */
+    async sendByebye() {
+        await Promise.all([...this.devices.values()].map((device) => this.sendByebyeFor(device)));
     }
-    sendByebyeFor(device) {
+    async sendByebyeFor(device) {
         const socket = this.socket;
         if (!socket) {
             return;
         }
-        for (const { nt, usnSuffix } of this.notificationTypes(device)) {
+        const sends = this.notificationTypes(device).map(({ nt, usnSuffix }) => {
             const usn = `${device.udn}${usnSuffix}`;
             const message = 'NOTIFY * HTTP/1.1\r\n' +
                 `HOST: ${SSDP_ADDRESS}:${SSDP_PORT}\r\n` +
@@ -179,8 +178,11 @@ export class SsdpAdvertiser {
                 `USN: ${usn}\r\n` +
                 '\r\n';
             const buf = Buffer.from(message, 'ascii');
-            socket.send(buf, 0, buf.length, SSDP_PORT, SSDP_ADDRESS);
-        }
+            return new Promise((resolve) => {
+                socket.send(buf, 0, buf.length, SSDP_PORT, SSDP_ADDRESS, () => resolve());
+            });
+        });
+        await Promise.all(sends);
     }
     handleMessage(msg, rinfo) {
         const text = msg.toString('ascii');

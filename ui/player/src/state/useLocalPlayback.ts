@@ -37,7 +37,7 @@
  */
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { SendspinPlayer } from '@sendspin/sendspin-js';
-import { useApi } from '@/state/ServerContext';
+import { useServer } from '@/state/ServerContext';
 import { ApiError } from '@/api/client';
 import type { ApiAudioFormat, ApiLocalDestination, ApiZoneState } from '@/api/types';
 
@@ -300,7 +300,7 @@ function storeClientId(clientId: string): void {
 }
 
 export function useLocalPlayback(): LocalPlaybackState {
-  const api = useApi();
+  const { api, status } = useServer();
   // One shared snapshot, so `App` and `Transport` see the same socket rather than two copies.
   const snapshot = useSyncExternalStore(subscribeLive, getLive, getLive);
   const { volume, nowPlaying, format } = snapshot;
@@ -316,6 +316,11 @@ export function useLocalPlayback(): LocalPlaybackState {
     player: SendspinPlayer;
     registered: ApiLocalDestination;
   } | null>(null);
+
+  /** Bumped to register again after an attempt that failed. */
+  const [attempt, setAttempt] = useState(0);
+  /** The last attempt failed; the next time the server answers is the time to try again. */
+  const failed = useRef(false);
 
   /**
    * Holds the latest `enable`, so the gesture listener below does not have to be re-registered
@@ -338,7 +343,9 @@ export function useLocalPlayback(): LocalPlaybackState {
    * once at the document covers every route into playback, including ones not written yet.
    */
   useEffect(() => {
-    if (live.connected || live.busy) {
+    // Not before there is something to connect: each listener fires once, and a tap in the first
+    // moments of the page would otherwise be spent on nothing and leave the tab silent for good.
+    if (!ready || live.connected || live.busy) {
       return;
     }
     const onGesture = (): void => {
@@ -352,7 +359,7 @@ export function useLocalPlayback(): LocalPlaybackState {
       document.removeEventListener('pointerdown', onGesture);
       document.removeEventListener('keydown', onGesture);
     };
-  }, [snapshot.connected, snapshot.busy]);
+  }, [ready, snapshot.connected, snapshot.busy]);
 
   useEffect(() => {
     let cancelled = false;
@@ -365,16 +372,18 @@ export function useLocalPlayback(): LocalPlaybackState {
     // the second is using and the destination disappears. A hot reload does the same. Sharing the
     // in-flight promise is half the fix; the deferred release below is the other half.
     registrationRefs += 1;
-    registration ??= api.registerLocalDestination(DEFAULT_NAME, readStoredClientId());
+    const mine = (registration ??= api.registerLocalDestination(DEFAULT_NAME, readStoredClientId()));
+    failed.current = false;
 
     void (async () => {
       try {
         // The server issues the authoritative id; a stored one is only a request to reclaim it.
-        const registered = await registration;
+        const registered = await mine;
         storeClientId(registered.clientId);
         if (cancelled) {
           return;
         }
+        setLive({ error: null });
         const player = new SendspinPlayer({
           // From the registration, not locally invented: the server expects exactly this id in
           // the Sendspin `client/hello`.
@@ -463,7 +472,12 @@ export function useLocalPlayback(): LocalPlaybackState {
         created = { player, registered };
         setReady(created);
       } catch (err) {
+        // A failed registration must not be the one every later attempt is handed.
+        if (registration === mine) {
+          registration = null;
+        }
         if (!cancelled) {
+          failed.current = true;
           setLive({ error: err instanceof ApiError ? err.code : (err as Error).message });
         }
       }
@@ -496,7 +510,53 @@ export function useLocalPlayback(): LocalPlaybackState {
           .catch(() => undefined);
       }, RELEASE_GRACE_MS);
     };
-  }, [api]);
+  }, [api, attempt]);
+
+  /**
+   * Take our place again when the server comes back.
+   *
+   * Registrations live in the server's memory, so one that restarted has forgotten this tab. The audio
+   * socket reconnects by itself, but to a destination that no longer exists: the browser stayed in the
+   * list and every command to it answered 404 until the page was reloaded. Registering under the same
+   * client id is safe either way — a server that merely lost the connection hands back the record it
+   * still has.
+   */
+  const wasOpen = useRef(false);
+  const readyRef = useRef(ready);
+  readyRef.current = ready;
+  useEffect(() => {
+    if (status !== 'open') {
+      return undefined;
+    }
+    const again = wasOpen.current;
+    wasOpen.current = true;
+    if (failed.current) {
+      setAttempt((count) => count + 1);
+      return undefined;
+    }
+    const held = readyRef.current;
+    if (!again || !held) {
+      return undefined;
+    }
+    let current = true;
+    const renewed = api.registerLocalDestination(DEFAULT_NAME, held.registered.clientId);
+    void renewed
+      .then((registered) => {
+        if (!current) {
+          return;
+        }
+        // The one to release on teardown is now this one.
+        registration = renewed;
+        if (live.destination) {
+          setLive({ destination: registered });
+        }
+        setReady((prev) => (prev?.player === held.player ? { player: prev.player, registered } : prev));
+      })
+      .catch(() => undefined);
+    return () => {
+      current = false;
+    };
+  }, [api, status]);
 
   /**
    * Starts playing here. **Must be called straight from a click handler.**

@@ -1,4 +1,5 @@
 import type { ZoneConfig } from '@/domain/config/types';
+import { normalizeSerial } from '@/shared/utils/mac';
 
 export interface ZoneDescriptor {
   id: number;
@@ -20,12 +21,13 @@ export function extractZonesFromLoxoneConfig(
     return [];
   }
 
+  const audioSerial = normalizeSerial(macId);
   let server: Record<string, unknown> | undefined;
 
   for (const item of parsedConfig) {
     if (item && typeof item === 'object') {
       const matchKey = Object.keys(item).find(
-        (key) => key.trim().toUpperCase() === macId,
+        (key) => normalizeSerial(key) === audioSerial,
       );
       if (matchKey) {
         server = item[matchKey] as Record<string, unknown>;
@@ -52,7 +54,7 @@ export function extractZonesFromLoxoneConfig(
       return;
     }
 
-    const serial = String(ext.serial ?? '').trim().toUpperCase();
+    const serial = normalizeSerial(ext.serial);
     if (!serial) {
       return;
     }
@@ -65,7 +67,6 @@ export function extractZonesFromLoxoneConfig(
     extensionMap.set(serial, { label });
   });
 
-  const audioSerial = macId;
   const serverName =
     typeof server.name === 'string' && server.name.trim()
       ? server.name.trim()
@@ -84,7 +85,7 @@ export function extractZonesFromLoxoneConfig(
         if (channel && typeof channel.id === 'string') {
           const [rawSerial] = channel.id.split('#');
           if (rawSerial) {
-            serial = rawSerial.trim().toUpperCase();
+            serial = normalizeSerial(rawSerial);
             break outputsLoop;
           }
         }
@@ -108,11 +109,18 @@ export function extractZonesFromLoxoneConfig(
     return { serial, label };
   };
 
-  return players.map((player: Record<string, unknown>, index: number) => {
-    const id = Number(player.playerid ?? player.id ?? 0);
+  const seen = new Set<number>();
+  return players.flatMap((player: Record<string, unknown> | null, index: number) => {
+    // Zone 0 is what an unreadable command resolves to, so it must never be a real zone, and
+    // two players under one id would overwrite each other's settings.
+    const id = Number(player?.playerid ?? player?.id);
+    if (!player || !Number.isInteger(id) || id <= 0 || seen.has(id)) {
+      return [];
+    }
+    seen.add(id);
     const resolved = resolvePlayerSource(player);
 
-    return {
+    return [{
       id,
       name:
         typeof player.name === 'string' && player.name.trim()
@@ -125,7 +133,7 @@ export function extractZonesFromLoxoneConfig(
         typeof player.uuid === 'string' && player.uuid.trim()
           ? player.uuid.trim()
           : undefined,
-    };
+    }];
   });
 }
 

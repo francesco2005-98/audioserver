@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 const DEVICE_URL = 'https://auth.tidal.com/v1/oauth2/device_authorization';
 const TOKEN_URL = 'https://auth.tidal.com/v1/oauth2/token';
 const SESSIONS_URL = 'https://api.tidal.com/v1/sessions';
+const REQUEST_TIMEOUT_MS = 10_000;
 const SCOPE = 'r_usr w_usr w_sub';
 
 export type TidalLoginResult = {
@@ -29,6 +30,8 @@ type Session = {
   intervalMs: number;
   expiresAt: number;
   nextPollAt: number;
+  /** A poll is on the wire; the code can only be redeemed once. */
+  polling?: boolean;
   status: TidalLoginStatus;
   result?: TidalLoginResult;
 };
@@ -85,6 +88,7 @@ export async function startTidalDeviceLogin(input: {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body,
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   const payload = (await response.json().catch(() => null)) as Record<string, unknown> | null;
   if (!response.ok || !payload) {
@@ -146,10 +150,19 @@ export async function readTidalLogin(loginId: string): Promise<TidalLoginStatus>
     session.status = { state: 'error', error: 'expired', message: 'The Tidal code expired. Start again.' };
     return session.status;
   }
-  if (Date.now() < session.nextPollAt) {
+  if (session.polling || Date.now() < session.nextPollAt) {
     return { state: 'pending' };
   }
   session.nextPollAt = Date.now() + session.intervalMs;
+  session.polling = true;
+  try {
+    return await pollTidalLogin(session);
+  } finally {
+    session.polling = false;
+  }
+}
+
+async function pollTidalLogin(session: Session): Promise<TidalLoginStatus> {
   const response = await fetch(TOKEN_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -160,7 +173,12 @@ export async function readTidalLogin(loginId: string): Promise<TidalLoginStatus>
       grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
       scope: SCOPE,
     }),
-  });
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  }).catch(() => null);
+  // The code is still good when the network was not; the next poll asks again.
+  if (!response) {
+    return { state: 'pending' };
+  }
   const payload = (await response.json().catch(() => null)) as Record<string, unknown> | null;
   const classified = classifyTidalPoll(response.status, payload);
   if (classified.kind === 'pending') {
@@ -219,7 +237,12 @@ export async function refreshTidalAccessToken(input: {
       client_id: input.clientId,
       client_secret: input.clientSecret,
     }),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
+  // An outage says nothing about the session, so it must not read as a refused renewal.
+  if (response.status >= 500 || response.status === 429) {
+    throw new Error(`tidal token endpoint answered ${response.status}`);
+  }
   const payload = (await response.json().catch(() => null)) as Record<string, unknown> | null;
   if (!response.ok || !payload || typeof payload.access_token !== 'string') return null;
   return {
@@ -261,6 +284,8 @@ export function classifyTidalPoll(
   if (error === 'access_denied') {
     return { kind: 'error', error: 'access_denied', message: 'Tidal sign-in was declined.' };
   }
+  // Tidal being busy or down does not end the sign-in; the code stays valid.
+  if (!error && (status >= 500 || status === 429)) return { kind: 'pending' };
   const description = typeof payload?.error_description === 'string' ? payload.error_description : '';
   return {
     kind: 'error',
@@ -286,7 +311,10 @@ async function loadTidalProfile(
 ): Promise<{ userId?: string; userName?: string; countryCode?: string }> {
   if (known.userName && known.countryCode) return known;
   try {
-    const response = await fetch(SESSIONS_URL, { headers: { Authorization: `Bearer ${accessToken}` } });
+    const response = await fetch(SESSIONS_URL, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
     if (!response.ok) return known;
     const body = (await response.json()) as Record<string, unknown>;
     return {

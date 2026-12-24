@@ -295,7 +295,7 @@ class MixedGroupController implements MixedGroupCoordinator {
     }
     const key = this.buildSourceKey(source, outputSettings, contentKey || undefined);
     const existing = this.localPcmTaps.get(leaderId);
-    if (existing && existing.sourceKey === key) {
+    if (existing && existing.sourceKey === key && isStreamAlive(existing.tap.stream)) {
       return {
         stream: existing.tap.stream,
         format: existing.format,
@@ -493,13 +493,7 @@ class MixedGroupController implements MixedGroupCoordinator {
     for (const memberId of members) {
       const memberSession = this.audioManager.getSession(memberId);
       if (!memberSession) {
-        void this.zones.playContent(
-          memberId,
-          leaderAudiopath,
-          isLineInAudiopath(leaderAudiopath) ? 'linein' : 'serviceplay',
-          metadata,
-          startAtSec ? { startAtSec } : undefined,
-        );
+        this.followLeader(memberId, leaderAudiopath, metadata, startAtSec);
         continue;
       }
       const memberPath = memberSession.metadata?.audiopath ?? '';
@@ -511,14 +505,31 @@ class MixedGroupController implements MixedGroupCoordinator {
       if (same && memberSession.state === 'playing') {
         continue;
       }
-      void this.zones.playContent(
+      this.followLeader(memberId, leaderAudiopath, metadata, startAtSec);
+    }
+  }
+
+  private followLeader(
+    memberId: number,
+    audiopath: string,
+    metadata: PlaybackMetadata,
+    startAtSec: number | null,
+  ): void {
+    Promise.resolve(
+      this.zones.playContent(
         memberId,
-        leaderAudiopath,
-        isLineInAudiopath(leaderAudiopath) ? 'linein' : 'serviceplay',
+        audiopath,
+        isLineInAudiopath(audiopath) ? 'linein' : 'serviceplay',
         metadata,
         startAtSec ? { startAtSec } : undefined,
-      );
-    }
+      ),
+    ).catch((error) => {
+      this.log.warn('mixed group member failed to follow its leader', {
+        zoneId: memberId,
+        audiopath,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    });
   }
 
   private syncMembersToPcmStream(
@@ -648,7 +659,7 @@ class MixedGroupController implements MixedGroupCoordinator {
 
   private ensureFanout(leaderId: number, source: NodeJS.ReadableStream): PipeFanout {
     const existing = this.pipeFanouts.get(leaderId);
-    if (existing && existing.source === source) {
+    if (existing && existing.source === source && !existing.isClosed()) {
       return existing;
     }
     if (existing) {
@@ -682,6 +693,15 @@ class MixedGroupController implements MixedGroupCoordinator {
 
 const MAX_FANOUT_BUFFER_BYTES = 512 * 1024;
 
+/**
+ * Whether a tap can still deliver audio. One that ran to the end of its track keeps its source key,
+ * so the same track played again (repeat one) would hand the members a stream with nothing left.
+ */
+function isStreamAlive(stream: NodeJS.ReadableStream): boolean {
+  const { destroyed, readableEnded } = stream as { destroyed?: boolean; readableEnded?: boolean };
+  return !destroyed && !readableEnded;
+}
+
 class PipeFanout {
   public readonly source: NodeJS.ReadableStream;
   private readonly members = new Map<number, PassThrough>();
@@ -708,6 +728,10 @@ class PipeFanout {
     source.once('end', this.onEndHandler);
     source.once('close', this.onEndHandler);
     source.once('error', this.onErrorHandler);
+  }
+
+  public isClosed(): boolean {
+    return this.closed;
   }
 
   public ensureMember(memberId: number): PassThrough {

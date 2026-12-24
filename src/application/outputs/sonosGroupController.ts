@@ -24,16 +24,36 @@ class SonosGroupController {
   private readonly outputs = new Map<number, SonosGroupParticipant>();
   private readonly lastMembersByLeader = new Map<number, Set<number>>();
 
+  private work: Promise<void> = Promise.resolve();
+
   constructor() {
     onGroupChanged((event, _leader, record) => {
       if (event === 'remove' && record) {
-        void this.handleGroupRemoved(record);
+        this.enqueue(() => this.handleGroupRemoved(record));
         return;
       }
       if ((event === 'new' || event === 'update') && record) {
-        void this.syncGroup(record);
+        this.enqueue(() => this.syncGroup(record));
       }
     });
+  }
+
+  /**
+   * One change after the other. Regrouping in the app removes the group and creates the new one in
+   * the same breath, and run side by side the leave of the old group overtook the join of the new.
+   */
+  private enqueue(change: () => Promise<void>): void {
+    this.work = this.work.then(change).catch((err) => {
+      this.log.warn('sonos group change failed', {
+        message: err instanceof Error ? err.message : String(err),
+      });
+    });
+  }
+
+  private rememberJoined(leaderId: number, memberId: number): void {
+    const joined = this.lastMembersByLeader.get(leaderId) ?? new Set<number>();
+    joined.add(memberId);
+    this.lastMembersByLeader.set(leaderId, joined);
   }
 
   public register(zoneId: number, output: SonosGroupParticipant): void {
@@ -56,7 +76,12 @@ class SonosGroupController {
     }
     const leaderUdn = await leader.ensureDeviceInfo();
     const leaderS2GroupId = leader.getS2GroupId();
-    return joinMember(output, leaderUdn, leaderS2GroupId);
+    const joined = await joinMember(output, leaderUdn, leaderS2GroupId);
+    if (joined && getGroupByZone(output.getZoneId())?.leader === group.leader) {
+      // Remembered like any other join, or the speaker is never told to leave again.
+      this.rememberJoined(group.leader, output.getZoneId());
+    }
+    return joined;
   }
 
   public async syncGroupMembers(leader: SonosGroupParticipant): Promise<void> {
@@ -74,7 +99,9 @@ class SonosGroupController {
     for (const memberId of members) {
       const output = this.outputs.get(memberId);
       if (!output) continue;
-      await this.joinLogged(group.leader, memberId, output, leaderUdn, leaderS2GroupId);
+      if (await this.joinLogged(group.leader, memberId, output, leaderUdn, leaderS2GroupId)) {
+        this.rememberJoined(group.leader, memberId);
+      }
     }
   }
 

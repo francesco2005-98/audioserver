@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import { copyFile, mkdir, stat, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 
 export interface AlertFileInfo {
   id: string;
@@ -16,6 +16,11 @@ export const ALERT_FILE_MAP: Record<string, string> = {
   wecker: 'buzzer.mp3',
   clock: 'buzzer.mp3',
 };
+
+/** The file for an alert id, or undefined. Ids come from request paths, so only own keys count. */
+export function alertFilename(id: string): string | undefined {
+  return Object.hasOwn(ALERT_FILE_MAP, id) ? ALERT_FILE_MAP[id] : undefined;
+}
 
 const ALERTS_DIR = resolve(process.cwd(), 'public', 'alerts');
 const ALERTS_ORIGINAL_DIR = resolve(ALERTS_DIR, 'original');
@@ -36,8 +41,13 @@ export async function listAlertFiles(): Promise<AlertFileInfo[]> {
   return items;
 }
 
+/** The sound in use, for a backup. */
+export function readAlertFile(filename: string): Promise<Buffer> {
+  return readFile(resolve(ALERTS_DIR, filename));
+}
+
 export async function updateAlertFile(id: string, base64Data: string): Promise<void> {
-  const filename = ALERT_FILE_MAP[id];
+  const filename = alertFilename(id);
   if (!filename) {
     throw new Error('unknown-alert-id');
   }
@@ -46,6 +56,9 @@ export async function updateAlertFile(id: string, base64Data: string): Promise<v
   }
 
   const buffer = Buffer.from(base64Data, 'base64');
+  if (!buffer.length) {
+    throw new Error('missing-alert-data');
+  }
   const dest = resolve(ALERTS_DIR, filename);
   const backup = resolve(ALERTS_ORIGINAL_DIR, filename);
 
@@ -55,7 +68,7 @@ export async function updateAlertFile(id: string, base64Data: string): Promise<v
 }
 
 export async function revertAlertFile(id: string): Promise<void> {
-  const filename = ALERT_FILE_MAP[id];
+  const filename = alertFilename(id);
   if (!filename) {
     throw new Error('unknown-alert-id');
   }
@@ -80,8 +93,12 @@ async function ensureBackup(dest: string, backup: string): Promise<void> {
         await copyFile(dest, backup);
       }
     }
-  } catch {
-    // destination missing → nothing to back up
+  } catch (err) {
+    // destination missing → nothing to back up. Anything else means the original could not be saved,
+    // and the caller is about to overwrite it.
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw err;
+    }
   }
 }
 

@@ -1,10 +1,20 @@
 import type { SoloistBinaryStatus } from '@/ports/SoloistAdminPort';
 import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { createLogger } from '@/shared/logging/logger';
 import { resolveDataDir } from '@/shared/utils/file';
+import { advertisableIpv4Addresses } from '@/shared/utils/net';
+import {
+  listeningTcpPorts,
+  noteSoloistLine,
+  publishSoloistConnect,
+  shouldRepublishConnect,
+  type ConnectSighting,
+} from '@/adapters/inputs/spotify/soloist/soloistAnnouncement';
 
 const log = createLogger('Audio', 'SoloistProcess');
 
@@ -26,6 +36,34 @@ export function reserveWsPort(): Promise<number> {
       probe.close(() => (port > 0 ? resolve(port) : reject(new Error('no free port'))));
     });
   });
+}
+
+/**
+ * Drops container-bridge addresses out of Soloist's interface list.
+ *
+ * Soloist announces every address getifaddrs returns and lists the Docker
+ * bridge first, so a phone on the LAN never sees the device. Built in the
+ * image; absent in a checkout that has not been packaged, where Soloist runs
+ * exactly as before.
+ */
+const IFACE_FILTER_LIB =
+  process.env.AUDIOSERVER_IFACE_FILTER ?? '/usr/local/lib/libaudioserver-ifaces.so';
+
+/** True when the spawned Soloist will not announce container bridges. */
+export function ifaceFilterActive(): boolean {
+  try {
+    return fs.existsSync(IFACE_FILTER_LIB);
+  } catch {
+    return false;
+  }
+}
+
+function ifaceFilterEnv(): Record<string, string> {
+  if (!ifaceFilterActive()) {
+    return {};
+  }
+  const previous = process.env.LD_PRELOAD?.trim();
+  return { LD_PRELOAD: previous ? `${IFACE_FILTER_LIB} ${previous}` : IFACE_FILTER_LIB };
 }
 
 /** Where the user's own Soloist build lives. Never shipped — Spotify forbids redistributing it. */
@@ -392,12 +430,14 @@ async function runToCompletion(
     };
     child.stdout?.on('data', collect);
     child.stderr?.on('data', collect);
-    const timer = setTimeout(() => child.kill(), timeoutMs);
+    // Nothing to put away for a version question, so a build that hangs on it is not asked nicely.
+    const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);
     child.on('error', (error) => {
       clearTimeout(timer);
       resolve({ code: null, text: `${text}\n${error.message}` });
     });
-    child.on('exit', (code) => {
+    // 'close' rather than 'exit': the output can still be on its way when the process is gone.
+    child.on('close', (code) => {
       clearTimeout(timer);
       resolve({ code, text });
     });
@@ -424,6 +464,18 @@ const STORE_BUSY_MARKER = /another session is running|cannot lock data directory
  * waits, which from outside is indistinguishable from a slow start until the budget runs out.
  */
 const UNPAIRED_MARKER = /waiting for login|requires stored credentials/i;
+
+/**
+ * How long a run gets to leave on its own before it is killed outright.
+ *
+ * Shorter than what callers wait for its store: a process that ignores the request keeps its lock,
+ * and every track after it on that account would be refused until the server restarted.
+ */
+const KILL_GRACE_MS = 4000;
+/** How much of a line that never ends is kept; nothing read from the output is near this long. */
+const MAX_LINE_CHARS = 4096;
+/** How long after its process a run's last output may still arrive. */
+const OUTPUT_DRAIN_MS = 500;
 
 export type SoloistRunHandle = {
   /** Resolves with the exit code once the track is done and the process has gone. */
@@ -488,29 +540,26 @@ export function startPersistent(params: {
 }
 
 /**
- * Play exactly one track from one account's store, and be gone.
+ * Play from one account's store, as a Connect device the Spotify app can see.
  *
- * The whole reason this shape exists: the run ends when the track ends, so the end of a track is a
- * process exiting rather than something to be inferred from events that mean two things. It
- * advertises nothing, starts with shuffle and repeat off, and cannot be taken over — and because
- * the account is a directory rather than a session to be switched, playing from a different
- * account is nothing more than starting from a different one.
+ * `--single-track` plays the URI and exits with it, which is a clean end of track, and it also
+ * turns discovery off. Measured on 1.3.10.71: `enable_discovery_server: 0`. The room is then
+ * sounding and the Spotify app has no device to show. This run is the ordinary daemon instead,
+ * under the room's name, and the track is handed to it over the control channel. The process is
+ * stopped when that track is over, which is still what advances the queue.
  */
 export function startSingleTrack(params: {
   /** For the log file only; a run belongs to the room it is sounding in. */
   zoneId: number;
   store: SoloistStore;
-  uri: string;
   apiKey: string;
   deviceName: string;
   wsPort: number;
   env: Record<string, string>;
   onLine?: (line: string) => void;
 }): SoloistRunHandle {
-  const { zoneId, store, uri, apiKey, deviceName, wsPort, env, onLine } = params;
+  const { zoneId, store, apiKey, deviceName, wsPort, env, onLine } = params;
   const args = [
-    '-s', uri,
-    // Required even here, where nothing is ever advertised under it.
     '-n', deviceName,
     '-k', apiKey,
     '-D', store.data,
@@ -518,8 +567,6 @@ export function startSingleTrack(params: {
     // Bounded rather than the default of no limit: this store is written to on every track.
     '-z', CACHE_LIMIT_MB,
     '-w', `127.0.0.1:${wsPort}`,
-    // Nothing advertises this run, so the number is never seen by anybody; full scale is simply
-    // what it is true to say about a run that attenuates nothing.
     '-i', '100',
   ];
   return runTracked(zoneId, args, env, 'track', onLine);
@@ -531,7 +578,7 @@ export function startSingleTrack(params: {
  * `--pair` is Soloist advertising itself under a name, waiting for someone to pick it in their
  * Spotify app, storing what that hands it, and exiting. The same handshake a room goes through,
  * except that here it is done deliberately and the credentials it leaves behind are the whole
- * point — a `--single-track` run advertises nothing, so there is nobody to ask at play time.
+ * point. Playback is its own Connect device, under the room's name, so the app can show it.
  */
 export function startPairing(params: {
   store: SoloistStore;
@@ -565,10 +612,11 @@ function runTracked(
   });
 
   let child: ChildProcess | null = null;
+  let killTimer: NodeJS.Timeout | null = null;
   const done = new Promise<number | null>((resolve) => {
     try {
       child = spawn(binary, args, {
-        env: { ...process.env, ...env },
+        env: { ...process.env, ...ifaceFilterEnv(), ...env },
         stdio: ['ignore', 'pipe', 'pipe'],
       });
     } catch (error) {
@@ -581,9 +629,41 @@ function runTracked(
 
     const logPath = logPathFor(zoneId);
     const lines: string[] = [];
-    const onOutput = (chunk: Buffer): void => {
-      const text = chunk.toString('utf8');
-      lines.push(text);
+    let sighting: ConnectSighting = {};
+    let announced: { stop: () => void } | null = null;
+    let exited = false;
+    let lookingForPort = false;
+    const controlPort = Number(/127\.0\.0\.1:(\d+)/.exec(args.join(' '))?.[1] ?? 0);
+    const pid = child.pid;
+    const announce = (): void => {
+      if (announced || exited || !sighting.deviceName || !sighting.port) return;
+      if (!shouldRepublishConnect(sighting, advertisableIpv4Addresses())) return;
+      announced = publishSoloistConnect(sighting.deviceName, sighting.port);
+    };
+    // The ready line comes before the Connect service is listening, so this asks a few times.
+    const findConnectPort = async (): Promise<void> => {
+      if (lookingForPort || !pid) return;
+      lookingForPort = true;
+      for (let attempt = 0; attempt < 20 && !exited && !sighting.port; attempt += 1) {
+        const ports = (await listeningTcpPorts(pid)).filter((port) => port !== controlPort);
+        if (ports[0]) {
+          sighting = { ...sighting, port: ports[0] };
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+      if (!sighting.port && !exited) {
+        log.warn('could not find the spotify connect port of soloist', { zoneId, what });
+      }
+      announce();
+    };
+    const onOutput = (stream: { rest: string; decoder: StringDecoder }, chunk: Buffer): void => {
+      const fresh = stream.decoder.write(chunk);
+      lines.push(fresh);
+      // A chunk ends wherever the pipe was cut, which is as often as not inside the one line that
+      // says what is wrong.
+      const text = stream.rest + fresh;
+      if (lines.length > 400) lines.splice(0, lines.length - 200);
       const expiry = EXPIRY_RE.exec(text);
       if (expiry?.[1]) {
         resolveExpiry(Number(expiry[1]));
@@ -596,16 +676,27 @@ function runTracked(
       if (!fault && UNPAIRED_MARKER.test(text)) {
         fault = 'unpaired';
       }
-      for (const line of text.split('\n')) {
+      const complete = text.split('\n');
+      stream.rest = (complete.pop() ?? '').slice(-MAX_LINE_CHARS);
+      for (const line of complete) {
         const trimmed = line.trim();
         if (trimmed) {
           log.debug('soloist', { zoneId, line: trimmed.slice(0, 300) });
           onLine?.(trimmed);
+          sighting = noteSoloistLine(sighting, trimmed);
+          if (sighting.deviceName) {
+            if (sighting.port) announce();
+            else void findConnectPort();
+          }
         }
       }
     };
-    child.stdout?.on('data', onOutput);
-    child.stderr?.on('data', onOutput);
+    for (const pipe of [child.stdout, child.stderr]) {
+      const stream = { rest: '', decoder: new StringDecoder('utf8') };
+      pipe?.on('data', (chunk: Buffer) => onOutput(stream, chunk));
+      // The last line has no newline of its own when the process stops in the middle of one.
+      pipe?.on('end', () => stream.rest && onOutput(stream, Buffer.from('\n')));
+    }
 
     child.on('error', (error) => {
       log.warn('soloist failed', { zoneId, what, message: error.message });
@@ -613,6 +704,12 @@ function runTracked(
       resolve(null);
     });
     child.on('exit', (code) => {
+      exited = true;
+      if (killTimer) {
+        clearTimeout(killTimer);
+      }
+      announced?.stop();
+      announced = null;
       resolveExpiry(undefined);
       if (code === SOLOIST_EXIT_EXPIRED) {
         fault = 'expired';
@@ -620,13 +717,21 @@ function runTracked(
           zoneId,
         });
       }
-      // Keep the tail on disk: without a terminal Soloist buffers, so this is the only record of
-      // what it said when something goes wrong.
-      void fsp
-        .writeFile(logPath, lines.join('').slice(-64_000), 'utf8')
-        .catch(() => undefined);
       log.debug('soloist exited', { zoneId, what, code });
-      resolve(code);
+      const finish = (): void => {
+        clearTimeout(drain);
+        child?.off('close', finish);
+        // Keep the tail on disk: without a terminal Soloist buffers, so this is the only record of
+        // what it said when something goes wrong.
+        void fsp
+          .writeFile(logPath, lines.join('').slice(-64_000), 'utf8')
+          .catch(() => undefined);
+        resolve(code);
+      };
+      // Not on 'exit' itself: a refused store says so in its last breath, and that line can still
+      // be in the pipe when the process has gone.
+      const drain = setTimeout(finish, OUTPUT_DRAIN_MS);
+      child?.once('close', finish);
     });
   });
 
@@ -635,8 +740,12 @@ function runTracked(
     expiresInDays,
     fault: () => fault,
     stop: () => {
-      if (child && child.exitCode === null) {
+      if (child && child.exitCode === null && child.signalCode === null) {
         child.kill();
+        if (!killTimer) {
+          killTimer = setTimeout(() => child?.kill('SIGKILL'), KILL_GRACE_MS);
+          killTimer.unref();
+        }
       }
     },
   };

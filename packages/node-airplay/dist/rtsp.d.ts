@@ -53,5 +53,6 @@ export declare class RtspConnection {
     private onData;
     /** Pull every complete response out of the read buffer. */
     private drain;
+    private takePending;
     private failAll;
 }

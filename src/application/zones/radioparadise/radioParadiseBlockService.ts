@@ -138,6 +138,7 @@ export class RadioParadiseBlockService {
           trackMode: useGapless,
           currentTrackIndex: pickedIndex !== null ? pickedIndex : undefined,
         };
+        this.stop(zoneId);
         this.sessions.set(zoneId, session);
         this.prefetchNext(zoneId, session).catch(() => undefined);
         this.ensureTicker(zoneId);
@@ -170,6 +171,7 @@ export class RadioParadiseBlockService {
       mode: 'nowPlaying',
       nowPlayingUrl: fallback.nowPlayingUrl,
     };
+    this.stop(zoneId);
     this.sessions.set(zoneId, session);
     this.ensureTicker(zoneId);
     if (track) {
@@ -247,8 +249,15 @@ export class RadioParadiseBlockService {
         }
       }
     }
-    const currentIndex = this.findTrackIndex(block.tracks, currentTimeSec);
-    let nextIndex = currentIndex + delta;
+    // In track mode the clock counts from the start of the track, so it says nothing about where in
+    // the block that track sits — and getting here means the block has none left in this direction.
+    const trackIndex = session.trackMode ? session.currentTrackIndex : undefined;
+    let nextIndex =
+      trackIndex !== undefined
+        ? delta > 0
+          ? block.tracks.length
+          : -1
+        : this.findTrackIndex(block.tracks, currentTimeSec) + delta;
 
     if (nextIndex < 0) {
       if (session.previous) {
@@ -261,7 +270,7 @@ export class RadioParadiseBlockService {
           session.currentTrackIndex = nextIndex;
         }
       } else {
-        nextIndex = 0;
+        nextIndex = trackIndex ?? 0;
       }
     }
 

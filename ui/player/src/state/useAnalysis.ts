@@ -81,6 +81,18 @@ const SETTLE_FRACTION = 0.002;
 const MAX_ALIGN_DELAY_MS = 1500;
 
 /**
+ * How many clock readings the estimate looks back over.
+ *
+ * A minimum over *all* of them can only ever fall, so a client clock that runs faster than the
+ * server's would stay pinned to the first reading and drift off the music by some hundred
+ * milliseconds an hour. One arrives every 25 s, so this is a little over three minutes.
+ */
+const CLOCK_READINGS = 8;
+
+/** How long to wait before reopening a stream the browser has given up on. */
+const REOPEN_MS = 3000;
+
+/**
  * The geometry `/zones/{id}/analysis` bins and scales by.
  *
  * Read off the stream: `analysis.ready` states `spectrum` (the same `f_min`/`f_max`/`scale` the
@@ -260,7 +272,9 @@ const EMPTY: Analysis = {
 
 type Entry = {
   refs: number;
-  source: EventSource;
+  source: EventSource | null;
+  /** Set while the stream is down and waiting to be opened again. */
+  retry: ReturnType<typeof setTimeout> | null;
   /** What components read: the *drawn* values, ballistics applied. */
   state: Analysis;
   /** The latest wire values — the targets the drawn values chase. */
@@ -290,12 +304,14 @@ type Entry = {
   /**
    * `localMs - serverUs/1000`, or null before the first reading.
    *
-   * Kept as the *smallest* value seen rather than the latest. Each reading is inflated by however
+   * Kept as the *smallest* of the recent readings rather than the latest. Each reading is inflated by however
    * long that message spent in flight, so the minimum is the one that travelled fastest and sits
    * closest to the true offset — the same reason a time sync keeps its best round trip instead of
    * averaging them all.
    */
   clockOffsetMs: number | null;
+  /** The recent readings behind it, oldest first — see `CLOCK_READINGS`. */
+  clockReadings: number[];
   /** Samples waiting for their moment, in arrival order (which is timestamp order). */
   queue: Array<{ dueMs: number; event: Record<string, unknown> }>;
 };
@@ -312,8 +328,11 @@ function noteClock(entry: Entry, serverNowUs: unknown): void {
     return;
   }
   const offset = performance.now() - serverNowUs / 1000;
-  entry.clockOffsetMs =
-    entry.clockOffsetMs === null ? offset : Math.min(entry.clockOffsetMs, offset);
+  entry.clockReadings.push(offset);
+  if (entry.clockReadings.length > CLOCK_READINGS) {
+    entry.clockReadings.shift();
+  }
+  entry.clockOffsetMs = Math.min(...entry.clockReadings);
 }
 
 /**
@@ -368,7 +387,7 @@ function publish(entry: Entry): void {
 }
 
 function open(base: string, zoneId: number, rate: number): Entry {
-  const source = new EventSource(
+  const url =
     /*
      * Every reading this player can draw, in one subscription.
      *
@@ -377,11 +396,11 @@ function open(base: string, zoneId: number, rate: number): Entry {
      * one stream per room however many instruments read it (the entry below is refcounted), so the
      * cost is paid once while the deck is open and not at all while it is not.
      */
-    `${base}/zones/${zoneId}/analysis?types=loudness,spectrum,peak,pitch,stereo,correlation,truepeak,ebu,scope,gonio&rate=${rate}&bins=${SPECTRUM_BARS}`,
-  );
+    `${base}/zones/${zoneId}/analysis?types=loudness,spectrum,peak,pitch,stereo,correlation,truepeak,ebu,scope,gonio&rate=${rate}&bins=${SPECTRUM_BARS}`;
   const entry: Entry = {
     refs: 0,
-    source,
+    source: null,
+    retry: null,
     state: EMPTY,
     pending: EMPTY,
     frame: null,
@@ -397,6 +416,7 @@ function open(base: string, zoneId: number, rate: number): Entry {
     dirty: false,
     timeline: 'capture',
     clockOffsetMs: null,
+    clockReadings: [],
     queue: [],
   };
 
@@ -585,7 +605,7 @@ function open(base: string, zoneId: number, rate: number): Entry {
   };
   entry.frame = requestAnimationFrame(step);
 
-  source.onmessage = (message: MessageEvent<string>) => {
+  const onMessage = (message: MessageEvent<string>): void => {
     try {
       const event = JSON.parse(message.data) as Record<string, unknown>;
       if (event.type === 'analysis.ready') {
@@ -602,6 +622,7 @@ function open(base: string, zoneId: number, rate: number): Entry {
          * working. A fresh `analysis.ready` is the one moment we know a re-estimate is safe.
          */
         entry.clockOffsetMs = null;
+        entry.clockReadings.length = 0;
         entry.queue.length = 0;
         noteClock(entry, event.serverNowUs);
         return;
@@ -623,6 +644,28 @@ function open(base: string, zoneId: number, rate: number): Entry {
       // A malformed realtime sample must not take down the player.
     }
   };
+
+  /*
+   * `EventSource` reopens a connection that drops, but gives up for good on an answer that is not a
+   * stream — which is what a server that is still starting gives (404 for a zone it has not loaded
+   * yet). Without a second policy the meters stay dead until playback is stopped and started.
+   */
+  const connect = (): void => {
+    entry.retry = null;
+    const source = new EventSource(url);
+    entry.source = source;
+    source.onmessage = onMessage;
+    source.onerror = () => {
+      // Nothing is being measured now, so nothing may stay standing on the meters.
+      entry.queue.length = 0;
+      entry.pending = EMPTY;
+      entry.dirty = true;
+      if (source.readyState === EventSource.CLOSED && entry.retry === null) {
+        entry.retry = setTimeout(connect, REOPEN_MS);
+      }
+    };
+  };
+  connect();
 
   return entry;
 }
@@ -664,7 +707,10 @@ export function useAnalysis(zoneId: number, active: boolean, rate = 30): Analysi
       if (current.refs > 0) {
         return;
       }
-      current.source.close();
+      current.source?.close();
+      if (current.retry !== null) {
+        clearTimeout(current.retry);
+      }
       if (current.frame !== null) {
         cancelAnimationFrame(current.frame);
       }

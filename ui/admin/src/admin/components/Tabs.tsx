@@ -4,7 +4,6 @@ import './Tabs.css';
 
 export type TabDescriptor = {
   key: string;
-  label: string;
 };
 
 interface TabsProps {
@@ -97,7 +96,7 @@ export default function Tabs({ active, tabs, onChange }: TabsProps): JSX.Element
             }
           }}
         >
-          {tab.label}
+          {t(`tabs.${tab.key}`)}
         </button>
       ))}
     </nav>

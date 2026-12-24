@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { ComponentLogger } from '@/shared/logging/logger';
+import { isImportableConfig } from '@/application/config/importableConfig';
 import type { ConfigPort } from '@/ports/ConfigPort';
 import type { ContentManager } from '@/adapters/content/contentManager';
 import type { LoxoneWsNotifier } from '@/adapters/loxone/ws/notifier';
@@ -16,6 +17,12 @@ import type {
 } from '@/domain/config/types';
 import { defaultMacId, normalizeMacId } from '@/shared/utils/mac';
 import { defaultLocalIp } from '@/shared/utils/net';
+import { applyTimezone, isValidTimezone } from '@/shared/time/timezone';
+import {
+  addAudioserverExtension,
+  changeAudioserverSerial,
+  removeAudioserverExtension,
+} from '@/adapters/loxone/services/loxoneConfigService';
 import type { Route } from '@/adapters/http/adminApi/routeTypes';
 
 export type ConfigHandlerDeps = {
@@ -108,6 +115,8 @@ export function buildConfigRoutes(deps: ConfigHandlerDeps): Route[] {
     { method: 'DELETE', pattern: /^\/config\/zones\/(\d+)$/, handler: async (_req, res, match) => handleZoneDelete(Number(match[1]), res, deps) },
     { method: 'POST', pattern: /^\/config\/inputs$/, handler: async (req, res) => handleInputsUpdate(req, res, deps) },
     { method: 'POST', pattern: /^\/config\/system$/, handler: async (req, res) => handleSystemUpdate(req, res, deps) },
+    { method: 'POST', pattern: /^\/config\/extensions$/, handler: async (req, res) => handleExtensionAdd(req, res, deps) },
+    { method: 'DELETE', pattern: /^\/config\/extensions\/([^/]+)$/, handler: async (_req, res, match) => handleExtensionRemove(decodeURIComponent(match[1] ?? ''), res, deps) },
     { method: 'POST', pattern: /^\/config\/groups$/, handler: async (req, res) => handleGroupsUpdate(req, res, deps) },
     { method: 'POST', pattern: /^\/config\/content$/, handler: async (req, res) => handleContentUpdate(req, res, deps) },
     { method: 'POST', pattern: /^\/config\/import$/, handler: async (req, res) => handleImport(req, res, deps) },
@@ -194,6 +203,10 @@ async function handleZonesUpdate(
         }
         target.state = enforceStateControllerForOutput(target.state, target.output);
       } else {
+        // Zone 0 and ids of browser players are not configurable zones.
+        if (!Number.isInteger(incoming.id) || incoming.id! <= 0 || incoming.id! >= 9000) {
+          return;
+        }
         const nextZone = { ...incoming } as ZoneConfig & { transport?: unknown };
         if (
           incoming.output !== undefined ||
@@ -396,8 +409,9 @@ async function handleSystemUpdate(
           setupComplete?: boolean;
           managedPlayers?: boolean;
           crossfadeSec?: number;
+          timezone?: string;
         };
-        miniserver?: { ip?: string; port?: number; protocol?: 'http' | 'https' };
+        miniserver?: { ip?: string; port?: number; protocol?: 'http' | 'https'; confirmLoginHost?: string };
       }
     | null;
   if (res.writableEnded) {
@@ -421,9 +435,11 @@ async function handleSystemUpdate(
   const rawSetupComplete = hasAudioserver ? body.audioserver!.setupComplete : undefined;
   const rawManagedPlayers = hasAudioserver ? body.audioserver!.managedPlayers : undefined;
   const rawCrossfadeSec = hasAudioserver ? body.audioserver!.crossfadeSec : undefined;
+  const rawTimezone = hasAudioserver ? body.audioserver!.timezone : undefined;
   const rawMiniserverIp = hasMiniserver ? body.miniserver!.ip : undefined;
   const rawMiniserverPort = hasMiniserver ? body.miniserver!.port : undefined;
   const rawMiniserverProtocol = hasMiniserver ? body.miniserver!.protocol : undefined;
+  const rawConfirmLoginHost = hasMiniserver ? body.miniserver!.confirmLoginHost : undefined;
   if (
     typeof rawMac !== 'string' &&
     typeof rawIp !== 'string' &&
@@ -432,9 +448,11 @@ async function handleSystemUpdate(
     typeof rawSetupComplete !== 'boolean' &&
     typeof rawManagedPlayers !== 'boolean' &&
     typeof rawCrossfadeSec !== 'number' &&
+    typeof rawTimezone !== 'string' &&
     typeof rawMiniserverIp !== 'string' &&
     typeof rawMiniserverPort !== 'number' &&
-    typeof rawMiniserverProtocol !== 'string'
+    typeof rawMiniserverProtocol !== 'string' &&
+    typeof rawConfirmLoginHost !== 'string'
   ) {
     deps.sendJson(res, 400, { error: 'invalid-system-payload' });
     return;
@@ -471,6 +489,14 @@ async function handleSystemUpdate(
       return;
     }
     normalizedCrossfadeSec = rawCrossfadeSec;
+  }
+  let normalizedTimezone: string | null = null;
+  if (typeof rawTimezone === 'string') {
+    if (!isValidTimezone(rawTimezone)) {
+      deps.sendJson(res, 400, { error: 'invalid-timezone' });
+      return;
+    }
+    normalizedTimezone = rawTimezone.trim();
   }
   let normalizedMiniserverIp: string | null = null;
   if (typeof rawMiniserverIp === 'string') {
@@ -511,7 +537,7 @@ async function handleSystemUpdate(
       cfg.system.miniserver = defaultConfig().system.miniserver;
     }
     if (normalizedMac) {
-      cfg.system.audioserver.macId = normalizedMac;
+      changeAudioserverSerial(cfg, normalizedMac);
     }
     if (normalizedIp) {
       cfg.system.audioserver.ip = normalizedIp;
@@ -524,6 +550,9 @@ async function handleSystemUpdate(
     }
     if (normalizedCrossfadeSec !== null) {
       cfg.system.audioserver.crossfadeSec = normalizedCrossfadeSec;
+    }
+    if (normalizedTimezone) {
+      cfg.system.audioserver.timezone = normalizedTimezone;
     }
     if (typeof rawLoxoneEnabled === 'boolean') {
       cfg.system.audioserver.loxoneEnabled = rawLoxoneEnabled;
@@ -542,6 +571,11 @@ async function handleSystemUpdate(
     }
     if (normalizedMiniserverIp) {
       cfg.system.miniserver.ip = normalizedMiniserverIp;
+      cfg.system.miniserver.loginHost = normalizedMiniserverIp;
+    }
+    // Names the address the admin saw, so one that changed again meanwhile is not confirmed.
+    if (typeof rawConfirmLoginHost === 'string' && rawConfirmLoginHost === cfg.system.miniserver.ip) {
+      cfg.system.miniserver.loginHost = rawConfirmLoginHost;
     }
     if (normalizedMiniserverPort !== null) {
       cfg.system.miniserver.port = normalizedMiniserverPort;
@@ -550,7 +584,57 @@ async function handleSystemUpdate(
       cfg.system.miniserver.protocol = normalizedMiniserverProtocol;
     }
   });
+  if (normalizedTimezone) {
+    applyTimezone(normalizedTimezone);
+  }
   deps.sendJson(res, 204, {});
+}
+
+async function handleExtensionAdd(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: ConfigHandlerDeps,
+): Promise<void> {
+  const body = (await deps.readJsonBody(req, res)) as { name?: string } | null;
+  if (res.writableEnded) return;
+  try {
+    const created = await addAudioserverExtension(
+      deps.configPort,
+      typeof body?.name === 'string' ? body.name : undefined,
+    );
+    deps.sendJson(res, 200, { extension: created, extensions: deps.configPort.getConfig().system.audioserver.extensions });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    deps.sendJson(res, extensionErrorStatus(message), { error: message });
+  }
+}
+
+async function handleExtensionRemove(
+  mac: string,
+  res: ServerResponse,
+  deps: ConfigHandlerDeps,
+): Promise<void> {
+  try {
+    await removeAudioserverExtension(deps.configPort, mac);
+    deps.sendJson(res, 200, { extensions: deps.configPort.getConfig().system.audioserver.extensions });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    deps.sendJson(res, extensionErrorStatus(message), { error: message });
+  }
+}
+
+function extensionErrorStatus(message: string): number {
+  switch (message) {
+    case 'extension-limit':
+    case 'extension-in-use':
+      return 409;
+    case 'extension-not-found':
+      return 404;
+    case 'extension-serial':
+      return 400;
+    default:
+      return 500;
+  }
 }
 
 async function handleGroupsUpdate(
@@ -693,7 +777,7 @@ async function handleImport(
   if (res.writableEnded) {
     return;
   }
-  if (!body || typeof body !== 'object') {
+  if (!isImportableConfig(body)) {
     deps.sendJson(res, 400, { error: 'invalid-config' });
     return;
   }

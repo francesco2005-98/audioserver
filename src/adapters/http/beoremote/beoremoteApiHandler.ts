@@ -185,6 +185,8 @@ export class BeoremoteApiHandler {
     }
     const body = (await readJsonBody(req, res, MAX_BODY_BYTES)) as Record<string, unknown> | null;
     if (body === null) {
+      // Null without an answer is an empty body; the reader answers the other refusals itself.
+      if (!res.writableEnded) sendJson(res, 400, { error: 'invalid-json' });
       return;
     }
 
@@ -245,6 +247,8 @@ export class BeoremoteApiHandler {
     }
     const body = (await readJsonBody(req, res, MAX_BODY_BYTES)) as Record<string, unknown> | null;
     if (body === null) {
+      // Null without an answer is an empty body; the reader answers the other refusals itself.
+      if (!res.writableEnded) sendJson(res, 400, { error: 'invalid-json' });
       return;
     }
 

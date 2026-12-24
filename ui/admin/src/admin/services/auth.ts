@@ -1,4 +1,5 @@
 import { API_BASE, authHeaders, clearToken, credentialsMode, setToken } from '../config/apiConfig';
+import i18n from '../i18n';
 
 export type AdminSession = {
   username: string;
@@ -20,29 +21,41 @@ export function getLastAdminUsername(): string {
 function parseLoginError(raw: string): string {
   const sanitize = (text: string): string => text.replace(/miniserver/gi, 'controller');
   try {
-    const parsed = JSON.parse(raw) as { error?: string; message?: string; miniserverHost?: string };
+    const parsed = JSON.parse(raw) as {
+      error?: string;
+      message?: string;
+      miniserverHost?: string;
+      retryAfterSeconds?: number;
+    };
     const code = parsed.error ?? '';
     const host = typeof parsed.miniserverHost === 'string' ? parsed.miniserverHost.trim() : '';
-    if (code === 'miniserver-auth-required') return 'Authentication starts after pairing is complete.';
-    if (code === 'miniserver-not-configured') return 'Controller is not configured yet.';
-    if (code === 'invalid-credentials') return 'Invalid username or password.';
-    if (code === 'insufficient-permissions') return 'This user is not an admin account.';
+    if (code === 'miniserver-auth-required') return i18n.t('login.errors.pairingFirst');
+    if (code === 'miniserver-not-configured') return i18n.t('login.errors.notConfigured');
+    if (code === 'miniserver-changed') return i18n.t('login.errors.miniserverChanged');
+    if (code === 'too-many-attempts') {
+      return i18n.t('login.errors.tooManyAttempts', { seconds: parsed.retryAfterSeconds ?? 30 });
+    }
+    if (code === 'invalid-credentials') return i18n.t('login.errors.invalidCredentials');
+    if (code === 'insufficient-permissions') return i18n.t('login.errors.notAdmin');
     if (code === 'miniserver-unreachable') {
       return host
-        ? `Cannot reach controller at ${host}. Check network and controller status.`
-        : 'Cannot reach the controller right now. Check network and controller status.';
+        ? i18n.t('login.errors.unreachableAt', { host })
+        : i18n.t('login.errors.unreachable');
     }
     if (code === 'miniserver-protocol') {
-      if (parsed.message && parsed.message.trim()) return `Authentication error: ${sanitize(parsed.message.trim())}`;
-      return 'Controller responded with unexpected authentication data.';
+      if (parsed.message && parsed.message.trim()) return i18n.t('login.errors.protocol', { message: sanitize(parsed.message.trim()) });
+      return i18n.t('login.errors.unexpectedData');
     }
-    if (code === 'invalid-auth-payload') return 'Enter username and password.';
+    if (code === 'already-set-up') return i18n.t('login.errors.alreadySetUp');
+    if (code === 'invalid-username') return i18n.t('login.errors.invalidUsername');
+    if (code === 'invalid-password') return i18n.t('login.errors.invalidPassword');
+    if (code === 'invalid-auth-payload') return i18n.t('login.errors.enterBoth');
     if (parsed.message && parsed.message.trim()) return sanitize(parsed.message.trim());
-    if (code === 'auth-required') return 'Please sign in to continue.';
+    if (code === 'auth-required') return i18n.t('login.errors.signInFirst');
     if (code) return code;
     return sanitize(raw);
   } catch {
-    return sanitize(raw) || 'Unable to sign in right now.';
+    return sanitize(raw) || i18n.t('login.errors.failed');
   }
 }
 
@@ -71,10 +84,10 @@ export async function loginAdminAt(
 ): Promise<AdminSession> {
   const normalizedUser = username.trim();
   if (!normalizedUser) {
-    throw new Error('Enter a username.');
+    throw new Error(i18n.t('login.errors.enterUsername'));
   }
   if (!password.trim()) {
-    throw new Error('Enter a password.');
+    throw new Error(i18n.t('login.errors.enterPassword'));
   }
 
   const response = await fetch(`${base}/auth/login`, {
@@ -86,7 +99,7 @@ export async function loginAdminAt(
 
   if (!response.ok) {
     const body = await response.text().catch(() => '');
-    throw new Error(parseLoginError(body || `Request failed (${response.status})`));
+    throw new Error(parseLoginError(body || `${i18n.t('login.errors.failed')} (${response.status})`));
   }
 
   if (isBrowser()) {
@@ -100,7 +113,7 @@ export async function loginAdminAt(
   }
   const parsed = parseAuthMe(payload);
   if (!parsed) {
-    throw new Error('Authentication succeeded but session response was invalid.');
+    throw new Error(i18n.t('login.errors.badSession'));
   }
   return parsed;
 }
@@ -114,10 +127,10 @@ export async function loginAdmin(username: string, password: string): Promise<Ad
 export async function setupAdmin(username: string, password: string): Promise<AdminSession> {
   const normalizedUser = username.trim();
   if (!normalizedUser) {
-    throw new Error('Enter a username.');
+    throw new Error(i18n.t('login.errors.enterUsername'));
   }
   if (!password.trim()) {
-    throw new Error('Enter a password.');
+    throw new Error(i18n.t('login.errors.enterPassword'));
   }
 
   const response = await fetch(`${API_BASE}/auth/setup`, {
@@ -129,7 +142,7 @@ export async function setupAdmin(username: string, password: string): Promise<Ad
 
   if (!response.ok) {
     const body = await response.text().catch(() => '');
-    throw new Error(parseLoginError(body || `Request failed (${response.status})`));
+    throw new Error(parseLoginError(body || `${i18n.t('login.errors.failed')} (${response.status})`));
   }
 
   if (isBrowser()) {
@@ -143,7 +156,7 @@ export async function setupAdmin(username: string, password: string): Promise<Ad
   }
   const parsed = parseAuthMe(payload);
   if (!parsed) {
-    throw new Error('Setup succeeded but the response was invalid.');
+    throw new Error(i18n.t('login.errors.badSetup'));
   }
   return parsed;
 }
@@ -157,7 +170,7 @@ export async function fetchAdminSession(): Promise<AdminSession | null> {
   if (response.status === 401) return null;
   if (!response.ok) {
     const body = await response.text().catch(() => '');
-    throw new Error(parseLoginError(body || `Request failed (${response.status})`));
+    throw new Error(parseLoginError(body || `${i18n.t('login.errors.failed')} (${response.status})`));
   }
   const payload = (await response.json().catch(() => null)) as unknown;
   const parsed = parseAuthMe(payload);

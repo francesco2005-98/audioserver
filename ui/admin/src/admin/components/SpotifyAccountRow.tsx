@@ -34,9 +34,18 @@ export function SpotifyAccountRow(props: Props): React.ReactElement {
   const state = ((): { text: string; tone: 'ok' | 'warn' | 'wait' } => {
     if (waiting) {
       return {
-        text: t('content.spotify.playback.waiting', {
-          device: status?.pairing?.deviceName ?? t('content.spotify.playback.thisServer'),
-        }),
+        text:
+          t('content.spotify.playback.waiting', {
+            device: status?.pairing?.deviceName ?? t('content.spotify.playback.thisServer'),
+          }) +
+          (status?.pairing?.notice === 'virtual_networks'
+            ? ` ${t('content.spotify.playback.virtualNetworks')}`
+            : '') +
+          (playback.connectAddresses.length > 0
+            ? ` ${t('content.spotify.playback.announcedOn', {
+              addresses: playback.connectAddresses.join(', '),
+            })}`
+            : ` ${t('content.spotify.playback.noLanAddress')}`),
         tone: 'wait',
       };
     }
@@ -45,7 +54,9 @@ export function SpotifyAccountRow(props: Props): React.ReactElement {
         text:
           status?.pairing?.error === 'wrong_account'
             ? t('content.spotify.playback.wrongAccount', { user: status?.pairing?.username ?? '' })
-            : t('content.spotify.playback.notPicked'),
+            : status?.pairing?.error === 'discovery_busy'
+              ? t('content.spotify.playback.discoveryBusy')
+              : t('content.spotify.playback.notPicked'),
         tone: 'warn',
       };
     }
@@ -63,7 +74,16 @@ export function SpotifyAccountRow(props: Props): React.ReactElement {
       return { text: t('content.spotify.playback.justSignedIn'), tone: 'ok' };
     }
     if (ready) {
-      return { text: t('content.spotify.playback.ready'), tone: 'ok' };
+      return {
+        text:
+          `${t('content.spotify.playback.ready')} ` +
+          (playback.connectAddresses.length > 0
+            ? t('content.spotify.playback.announcedOn', {
+              addresses: playback.connectAddresses.join(', '),
+            })
+            : t('content.spotify.playback.noLanAddress')),
+        tone: playback.connectAddresses.length > 0 ? 'ok' : 'warn',
+      };
     }
     return { text: t('content.spotify.playback.browseOnly'), tone: 'warn' };
   })();

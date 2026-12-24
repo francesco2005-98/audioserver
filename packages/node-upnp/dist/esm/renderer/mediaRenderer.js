@@ -45,6 +45,7 @@ export class UpnpMediaRenderer {
     startedAtMs = 0;
     pausedElapsedSec = 0;
     subscriptions = new Map();
+    sidCounter = 0;
     renewTimer;
     log;
     constructor(opts) {
@@ -358,7 +359,15 @@ export class UpnpMediaRenderer {
             return;
         }
         const callbackUrl = firstCallback(String(req.headers['callback'] ?? ''));
-        const sid = `uuid:${this.opts.udn.slice(5)}-${service}-${this.subscriptions.size + 1}`;
+        if (existingSid && !callbackUrl) {
+            // Renewing a subscription we no longer hold: 412 makes the control point subscribe anew.
+            res.writeHead(412);
+            res.end();
+            return;
+        }
+        // Counted, not derived from the map size: that repeats an id still in use after an unsubscribe.
+        this.sidCounter += 1;
+        const sid = `uuid:${this.opts.udn.slice(5)}-${service}-${this.sidCounter}`;
         if (callbackUrl) {
             this.subscriptions.set(sid, {
                 sid,

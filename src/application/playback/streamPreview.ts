@@ -64,6 +64,7 @@ export function openStreamPreview(url: string): Promise<StreamPreview> {
     const body = new PassThrough();
     let streaming = false;
     let settled = false;
+    let stopped = false;
     // ffmpeg says why it gave up on stderr, and the last line of it is what makes a failed
     // preview diagnosable: "Server returned 404 Not Found" beats "could not play".
     let stderrTail = '';
@@ -80,6 +81,7 @@ export function openStreamPreview(url: string): Promise<StreamPreview> {
     const stop = (reason: string): void => {
       clearTimeout(startTimer);
       clearTimeout(maxTimer);
+      stopped = true;
       if (active?.stop === stop) {
         active = null;
       }
@@ -87,6 +89,10 @@ export function openStreamPreview(url: string): Promise<StreamPreview> {
         log.debug('stream preview stopped', { reason, url });
         child.kill('SIGKILL');
       }
+      // What ffmpeg had already written still arrives after the kill, and a write to an ended stream
+      // raises an error nobody listens for.
+      child.stdout.unpipe(body);
+      child.stdout.resume();
       body.end();
     };
 
@@ -113,6 +119,9 @@ export function openStreamPreview(url: string): Promise<StreamPreview> {
     // The pipe is attached inside the handler, in the same tick, so no data can slip past
     // between the sample that proves the stream works and the rest of it.
     child.stdout.once('data', (chunk: Buffer) => {
+      if (stopped) {
+        return;
+      }
       streaming = true;
       body.write(chunk);
       child.stdout.pipe(body);

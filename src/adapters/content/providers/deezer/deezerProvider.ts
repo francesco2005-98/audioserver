@@ -1,4 +1,5 @@
 import type { ContentFolder, ContentFolderItem, ContentServiceAccount, PlaylistEntry } from '@/ports/ContentTypes';
+import { slicedPage } from '@/adapters/content/folderPage';
 import { createLogger } from '@/shared/logging/logger';
 import { DEFAULT_MIN_SEARCH_LIMIT } from '@/adapters/content/utils/searchLimits';
 import type { ContentProvider, ProviderSearchCategories, ProviderSearchResult } from '@/adapters/content/ContentProvider';
@@ -68,81 +69,95 @@ export class DeezerProvider implements ContentProvider {
     const normalized = this.normalizeFolderId(folderId);
     switch (normalized.type) {
       case 'root':
-        return this.buildRootFolder(offset);
+        return this.buildRootFolder(offset, limit || 50);
       case 'chartsTracks': {
         const result = await this.fetchChartTracks(limit || 50, offset);
+        if (!result) return null;
         return {
           id: folderId,
           name: 'Top Tracks',
           service: 'deezer',
           start: offset,
-          totalitems: typeof result.total === 'number' ? result.total : result.items.length,
+          totalitems: typeof result.total === 'number' ? result.total : offset + result.items.length,
+          totalKnown: typeof result.total === 'number',
           items: result.items,
         };
       }
       case 'chartsAlbums': {
         const result = await this.fetchChartAlbums(limit || 50, offset);
+        if (!result) return null;
         return {
           id: folderId,
           name: 'Top Albums',
           service: 'deezer',
           start: offset,
-          totalitems: typeof result.total === 'number' ? result.total : result.items.length,
+          totalitems: typeof result.total === 'number' ? result.total : offset + result.items.length,
+          totalKnown: typeof result.total === 'number',
           items: result.items,
         };
       }
       case 'chartsArtists': {
         const result = await this.fetchChartArtists(limit || 50, offset);
+        if (!result) return null;
         return {
           id: folderId,
           name: 'Top Artists',
           service: 'deezer',
           start: offset,
-          totalitems: typeof result.total === 'number' ? result.total : result.items.length,
+          totalitems: typeof result.total === 'number' ? result.total : offset + result.items.length,
+          totalKnown: typeof result.total === 'number',
           items: result.items,
         };
       }
       case 'chartsPlaylists': {
         const result = await this.fetchChartPlaylists(limit || 50, offset);
+        if (!result) return null;
         return {
           id: folderId,
           name: 'Top Playlists',
           service: 'deezer',
           start: offset,
-          totalitems: typeof result.total === 'number' ? result.total : result.items.length,
+          totalitems: typeof result.total === 'number' ? result.total : offset + result.items.length,
+          totalKnown: typeof result.total === 'number',
           items: result.items,
         };
       }
       case 'albumItem': {
         const result = await this.fetchAlbumTracks(normalized.id, limit || 50, offset);
+        if (!result) return null;
         return {
           id: folderId,
           name: 'Album',
           service: 'deezer',
           start: offset,
-          totalitems: typeof result.total === 'number' ? result.total : result.items.length,
+          totalitems: typeof result.total === 'number' ? result.total : offset + result.items.length,
+          totalKnown: typeof result.total === 'number',
           items: result.items,
         };
       }
       case 'artistItem': {
         const result = await this.fetchArtistAlbums(normalized.id, limit || 50, offset);
+        if (!result) return null;
         return {
           id: folderId,
           name: 'Artist',
           service: 'deezer',
           start: offset,
-          totalitems: typeof result.total === 'number' ? result.total : result.items.length,
+          totalitems: typeof result.total === 'number' ? result.total : offset + result.items.length,
+          totalKnown: typeof result.total === 'number',
           items: result.items,
         };
       }
       case 'playlistItem': {
         const result = await this.fetchPlaylistTracks(normalized.id, limit || 50, offset);
+        if (!result) return null;
         return {
           id: folderId,
           name: 'Playlist',
           service: 'deezer',
           start: offset,
-          totalitems: typeof result.total === 'number' ? result.total : result.items.length,
+          totalitems: typeof result.total === 'number' ? result.total : offset + result.items.length,
+          totalKnown: typeof result.total === 'number',
           items: result.items,
         };
       }
@@ -243,20 +258,17 @@ export class DeezerProvider implements ContentProvider {
   /* Mapping helpers                                                          */
   /* ------------------------------------------------------------------------ */
 
-  private buildRootFolder(offset: number): ContentFolder {
-    return {
-      id: 'root',
-      name: this.displayLabel,
-      service: 'deezer',
-      start: offset,
-      totalitems: 4,
-      items: [
+  private buildRootFolder(offset: number, limit: number): ContentFolder {
+    return slicedPage(
+      { id: 'root', name: this.displayLabel, service: 'deezer', start: offset },
+      [
         this.folderLink('top-tracks', 'Top Tracks'),
         this.folderLink('top-albums', 'Top Albums'),
         this.folderLink('top-artists', 'Top Artists'),
         this.folderLink('top-playlists', 'Top Playlists'),
       ],
-    };
+      limit,
+    );
   }
 
   private folderLink(id: string, name: string): ContentFolderItem {
@@ -435,9 +447,16 @@ export class DeezerProvider implements ContentProvider {
         signal: AbortSignal.timeout(this.requestTimeoutMs),
       });
       if (!res.ok) {
+        this.log.warn('deezer request failed', { url, status: res.status });
         return null;
       }
       const data = (await res.json()) as T;
+      // Deezer reports failures (quota, unknown id) as HTTP 200 with an `error` object.
+      const error = (data as { error?: { message?: unknown; code?: unknown } } | null)?.error;
+      if (error) {
+        this.log.warn('deezer request rejected', { url, code: error.code, message: error.message });
+        return null;
+      }
       return data;
     } catch (err) {
       this.log.warn('deezer request failed', { url, message: err instanceof Error ? err.message : String(err) });
@@ -456,11 +475,12 @@ export class DeezerProvider implements ContentProvider {
   private async fetchChartTracks(
     limit: number,
     offset: number,
-  ): Promise<{ items: ContentFolderItem[]; total?: number }> {
+  ): Promise<{ items: ContentFolderItem[]; total?: number } | null> {
     const url = new URL(`${DEEZER_API_BASE}/chart/0/tracks`);
     url.searchParams.set('limit', String(limit));
     url.searchParams.set('index', String(offset));
     const data = await this.fetchJson<any>(url.toString());
+    if (!data) return null;
     const items = Array.isArray(data?.data) ? data.data : [];
     return {
       items: items.map((track: any) => this.mapTrack(track)),
@@ -471,11 +491,12 @@ export class DeezerProvider implements ContentProvider {
   private async fetchChartAlbums(
     limit: number,
     offset: number,
-  ): Promise<{ items: ContentFolderItem[]; total?: number }> {
+  ): Promise<{ items: ContentFolderItem[]; total?: number } | null> {
     const url = new URL(`${DEEZER_API_BASE}/chart/0/albums`);
     url.searchParams.set('limit', String(limit));
     url.searchParams.set('index', String(offset));
     const data = await this.fetchJson<any>(url.toString());
+    if (!data) return null;
     const items = Array.isArray(data?.data) ? data.data : [];
     return {
       items: items.map((album: any) => this.mapAlbum(album)),
@@ -486,11 +507,12 @@ export class DeezerProvider implements ContentProvider {
   private async fetchChartArtists(
     limit: number,
     offset: number,
-  ): Promise<{ items: ContentFolderItem[]; total?: number }> {
+  ): Promise<{ items: ContentFolderItem[]; total?: number } | null> {
     const url = new URL(`${DEEZER_API_BASE}/chart/0/artists`);
     url.searchParams.set('limit', String(limit));
     url.searchParams.set('index', String(offset));
     const data = await this.fetchJson<any>(url.toString());
+    if (!data) return null;
     const items = Array.isArray(data?.data) ? data.data : [];
     return {
       items: items.map((artist: any) => this.mapArtist(artist)),
@@ -501,11 +523,12 @@ export class DeezerProvider implements ContentProvider {
   private async fetchChartPlaylists(
     limit: number,
     offset: number,
-  ): Promise<{ items: ContentFolderItem[]; total?: number }> {
+  ): Promise<{ items: ContentFolderItem[]; total?: number } | null> {
     const url = new URL(`${DEEZER_API_BASE}/chart/0/playlists`);
     url.searchParams.set('limit', String(limit));
     url.searchParams.set('index', String(offset));
     const data = await this.fetchJson<any>(url.toString());
+    if (!data) return null;
     const items = Array.isArray(data?.data) ? data.data : [];
     return {
       items: items.map((playlist: any) => this.mapPlaylist(playlist)),
@@ -517,14 +540,22 @@ export class DeezerProvider implements ContentProvider {
     albumId: string,
     limit: number,
     offset: number,
-  ): Promise<{ items: ContentFolderItem[]; total?: number }> {
+  ): Promise<{ items: ContentFolderItem[]; total?: number } | null> {
     const url = new URL(`${DEEZER_API_BASE}/album/${encodeURIComponent(albumId)}/tracks`);
     url.searchParams.set('limit', String(limit));
     url.searchParams.set('index', String(offset));
     const data = await this.fetchJson<any>(url.toString());
+    if (!data) return null;
     const items = Array.isArray(data?.data) ? data.data : [];
+    // An album's track rows do not repeat the album, so title and cover come from the album
+    // itself; without them the tracks play with neither.
+    const album = items.some((track: any) => !track?.album)
+      ? await this.fetchJson<any>(`${DEEZER_API_BASE}/album/${encodeURIComponent(albumId)}`)
+      : null;
     return {
-      items: items.map((track: any) => this.mapTrack(track)),
+      items: items.map((track: any) =>
+        this.mapTrack(track?.album || !album ? track : { ...track, album }),
+      ),
       total: typeof data?.total === 'number' ? data.total : undefined,
     };
   }
@@ -533,11 +564,12 @@ export class DeezerProvider implements ContentProvider {
     artistId: string,
     limit: number,
     offset: number,
-  ): Promise<{ items: ContentFolderItem[]; total?: number }> {
+  ): Promise<{ items: ContentFolderItem[]; total?: number } | null> {
     const url = new URL(`${DEEZER_API_BASE}/artist/${encodeURIComponent(artistId)}/albums`);
     url.searchParams.set('limit', String(limit));
     url.searchParams.set('index', String(offset));
     const data = await this.fetchJson<any>(url.toString());
+    if (!data) return null;
     const items = Array.isArray(data?.data) ? data.data : [];
     return {
       items: items.map((album: any) => this.mapAlbum(album)),
@@ -549,11 +581,12 @@ export class DeezerProvider implements ContentProvider {
     playlistId: string,
     limit: number,
     offset: number,
-  ): Promise<{ items: ContentFolderItem[]; total?: number }> {
+  ): Promise<{ items: ContentFolderItem[]; total?: number } | null> {
     const url = new URL(`${DEEZER_API_BASE}/playlist/${encodeURIComponent(playlistId)}/tracks`);
     url.searchParams.set('limit', String(limit));
     url.searchParams.set('index', String(offset));
     const data = await this.fetchJson<any>(url.toString());
+    if (!data) return null;
     const items = Array.isArray(data?.data) ? data.data : [];
     return {
       items: items.map((track: any) => this.mapTrack(track)),

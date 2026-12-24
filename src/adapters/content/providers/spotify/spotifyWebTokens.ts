@@ -217,9 +217,10 @@ async function mint(): Promise<SessionTokens> {
  */
 export const webPathfinderSession = {
   getTokens: mint,
+  invalidate: resetWebTokenCache,
 };
 
-/** Drop the cached tokens. For tests, and for a deliberate re-mint after a Spotify change. */
+/** Drop the cached tokens: when Spotify rejects them, and in tests. */
 export function resetWebTokenCache(): void {
   clientToken = null;
   bearer = null;

@@ -95,6 +95,8 @@ export class DestinationService {
      * another subnet. Whatever host reached us is by definition reachable from there.
      */
     host?: string;
+    /** The caller came over https, where a browser refuses to open a plain `ws://` socket. */
+    secure?: boolean;
   }): Promise<ApiLocalDestination | null> {
     if (!this.browserZones) {
       // Built without the registry: say so rather than pretending to register.
@@ -116,7 +118,7 @@ export class DestinationService {
       protocol: 'sendspin',
       available: true,
       clientId: record.serial,
-      streamUrl: `ws://${options.host?.trim() || `127.0.0.1:${this.httpPort}`}/sendspin`,
+      streamUrl: `${options.secure ? 'wss' : 'ws'}://${options.host?.trim() || `127.0.0.1:${this.httpPort}`}/sendspin`,
     };
   }
 

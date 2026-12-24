@@ -62,7 +62,7 @@ export type SpotifyHandlerDeps = {
 export function buildSpotifyRoutes(deps: SpotifyHandlerDeps): Route[] {
   return [
     {
-      pattern: /^\/spotify\/auth\/callback/,
+      pattern: /^\/spotify\/auth\/callback$/,
       handler: async (req, res) =>
         handleSpotifyOAuthCallback(
           req,
@@ -225,6 +225,17 @@ function mergeDefined<T extends object>(base: T, patch: T): T {
   }
   return next;
 }
+
+/** Optional fields a saved service can lose again: sent as null or '' they go, left out they stay. */
+const CLEARABLE_SERVICE_FIELDS = [
+  'youtubeApiKey',
+  'ytmusicPoTokenUrl',
+  'deezerArl',
+  'tidalClientId',
+  'tidalClientSecret',
+  'soundcloudOauthToken',
+  'soundcloudClientId',
+] as const satisfies ReadonlyArray<keyof StreamingServiceConfig>;
 
 async function handleStreamingServiceCreate(
   req: IncomingMessage,
@@ -475,6 +486,12 @@ async function handleStreamingServiceCreate(
           storefront?: string;
         };
         delete cleaned.storefront;
+        for (const key of CLEARABLE_SERVICE_FIELDS) {
+          const sent = (body as Record<string, unknown> | null)?.[key];
+          // Still undefined in the new values: a finished Tidal sign-in brings its own client.
+          const emptied = sent === null || (typeof sent === 'string' && !sent.trim());
+          if (emptied && bridge[key] === undefined) delete cleaned[key];
+        }
         bridges[idx] = cleaned;
       } else {
         const cleaned = bridge as StreamingServiceConfig & { storefront?: string };

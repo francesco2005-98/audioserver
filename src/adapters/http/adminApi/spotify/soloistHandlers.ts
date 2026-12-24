@@ -3,6 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { createLogger } from '@/shared/logging/logger';
+import { advertisableIpv4Addresses } from '@/shared/utils/net';
 import type { ConfigPort } from '@/ports/ConfigPort';
 import type { SpotifyInputService } from '@/adapters/inputs/spotify/spotifyInputService';
 
@@ -90,6 +91,8 @@ export async function handleSoloistStatus(
     hostArch: hostArch(),
     binary,
     accounts,
+    // What Spotify Connect is announced on. A phone in another subnet never sees it.
+    connectAddresses: advertisableIpv4Addresses(),
   });
 }
 
@@ -201,13 +204,27 @@ export async function handleSoloistBinaryUpload(
   const target = deps.soloistAdmin.binaryPath();
   try {
     await fsp.mkdir(path.dirname(target), { recursive: true });
-    await fsp.writeFile(target, program, { mode: 0o700 });
+    // Renamed into place: a program that is running cannot be written to (ETXTBSY), which is
+    // the normal case when a newer version is uploaded while a zone plays.
+    const incoming = `${target}.new`;
+    try {
+      await fsp.writeFile(incoming, program, { mode: 0o700 });
+      await fsp.chmod(incoming, 0o700);
+      await fsp.rename(incoming, target);
+    } catch (error) {
+      await fsp.rm(incoming, { force: true }).catch(() => undefined);
+      throw error;
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     log.warn('storing the soloist binary failed', { message });
     deps.sendJson(res, 500, { error: 'store-failed', message });
     return;
   }
+
+  // Rooms that could not start without the program stay down until the zones are synced again.
+  const cfg = deps.configPort.getConfig();
+  deps.spotifyInputService.syncZones(cfg.zones ?? [], cfg.inputs?.spotify ?? null);
 
   // Run it once now rather than discovering at play time that it does not work on this host.
   const binary = await deps.soloistAdmin.binaryStatus();

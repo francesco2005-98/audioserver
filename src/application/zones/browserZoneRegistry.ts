@@ -6,7 +6,9 @@ import type { ZoneManagerFacade } from '@/application/zones/createZoneManager';
  * Manages ephemeral "browser" zones — virtual zones created at runtime by the
  * player webapp so a browser tab can act as its own audio destination. Zones
  * are NOT persisted to the configuration file; they disappear from the audio
- * server when the registry is shut down or the browser unregisters.
+ * server when the registry is shut down, when the browser unregisters, or when
+ * its Sendspin client stays away: `SendspinGateway` watches the connections and
+ * unregisters every zone here whose tab is gone or never connected.
  *
  * Each registered zone:
  *   - Gets an id in the reserved 9000-9999 range (separate from config zones).
@@ -71,6 +73,8 @@ export type RegisterOptions = {
 export class BrowserZoneRegistry {
   private readonly log = createLogger('Zones', 'BrowserRegistry');
   private readonly zones = new Map<number, BrowserZoneRecord>();
+  /** Removals under way, by serial. */
+  private readonly removals = new Map<string, Promise<void>>();
   private nextId = BROWSER_ZONE_ID_BASE;
 
   constructor(private readonly zoneManager: ZoneManagerFacade) {}
@@ -78,6 +82,11 @@ export class BrowserZoneRegistry {
   public async register(options: RegisterOptions = {}): Promise<BrowserZoneRecord> {
     const serial = options.serial?.trim() || '';
     if (serial) {
+      // Taking a zone down waits for its output to stop. A tab that comes back in that moment would
+      // be handed the zone that is about to vanish, so let it go first and give out a fresh one.
+      while (this.removals.has(serial)) {
+        await this.removals.get(serial);
+      }
       // Same browser identity coming back (page reload, reconnect) — return the
       // existing record so the player keeps its zoneId stable across mounts.
       for (const record of this.zones.values()) {
@@ -116,9 +125,20 @@ export class BrowserZoneRegistry {
   }
 
   public async unregister(zoneId: number): Promise<boolean> {
-    if (!this.zones.has(zoneId)) {
+    const record = this.zones.get(zoneId);
+    if (!record) {
       return false;
     }
+    let removal = this.removals.get(record.serial);
+    if (!removal) {
+      removal = this.remove(record);
+      this.removals.set(record.serial, removal);
+    }
+    await removal;
+    return true;
+  }
+
+  private async remove({ zoneId, serial }: BrowserZoneRecord): Promise<void> {
     try {
       await this.zoneManager.removeZone(zoneId);
     } catch (err) {
@@ -126,8 +146,8 @@ export class BrowserZoneRegistry {
       this.log.warn('removeZone failed', { zoneId, message });
     }
     this.zones.delete(zoneId);
+    this.removals.delete(serial);
     this.log.info('browser zone unregistered', { zoneId });
-    return true;
   }
 
   /**

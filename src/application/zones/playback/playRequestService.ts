@@ -73,8 +73,38 @@ export interface PlayRequestServiceDeps {
  */
 export class PlayRequestService {
   private readonly queueBuildTokens = new Map<number, string>();
+  /** Requests whose queue may still be built but must no longer start (the zone was stopped). */
+  private readonly startAborted = new Set<string>();
 
   constructor(private readonly deps: PlayRequestServiceDeps) {}
+
+  /** Forget the request in progress: something else has taken the zone over. */
+  public supersede(zoneId: number): void {
+    this.queueBuildTokens.delete(zoneId);
+    const ctx = this.deps.zoneRepo.get(zoneId);
+    if (ctx) {
+      delete ctx.metadata.queueFillToken;
+    }
+  }
+
+  /** The zone was stopped: let the request finish its queue, but do not start it any more. */
+  public abortStart(zoneId: number): void {
+    const token = this.queueBuildTokens.get(zoneId);
+    if (token) {
+      this.startAborted.add(token);
+    }
+  }
+
+  private isCurrentRequest(ctx: ZoneContext, token: string): boolean {
+    return this.queueBuildTokens.get(ctx.id) === token && this.deps.zoneRepo.get(ctx.id) === ctx;
+  }
+
+  private finishRequest(zoneId: number, token: string): void {
+    this.startAborted.delete(token);
+    if (this.queueBuildTokens.get(zoneId) === token) {
+      this.queueBuildTokens.delete(zoneId);
+    }
+  }
 
   public async play(
     zoneId: number,
@@ -115,6 +145,31 @@ export class PlayRequestService {
       }
     }
 
+    // Every request takes the zone over from the one before it. Building a queue can take seconds,
+    // and without this an album tapped first but resolved last replaced the one tapped after it.
+    const token = `${Date.now()}_${Math.random().toString(16).slice(2)}`;
+    this.queueBuildTokens.set(zoneId, token);
+    let handedOver = false;
+    try {
+      handedOver = await this.runRequest(ctx, req, type, token, metadata, options);
+    } finally {
+      if (!handedOver) {
+        this.finishRequest(zoneId, token);
+      }
+    }
+  }
+
+  /** Returns true when a background queue build still owns the token. */
+  private async runRequest(
+    ctx: ZoneContext,
+    req: ResolvedPlayRequest,
+    type: string,
+    token: string,
+    metadata?: PlaybackMetadata,
+    options?: { startAtSec?: number },
+  ): Promise<boolean> {
+    const zoneId = ctx.id;
+    const uri = req.uri;
     this.deps.audioManager.markPlayRequest(zoneId, { uri, type });
 
     if (hasSlowStreamResolution(req.provider)) {
@@ -148,9 +203,11 @@ export class PlayRequestService {
       hasParentContext: req.hasParentContext,
     });
 
-    if (await this.trySeekExistingQueue(ctx, req, metadata, options?.startAtSec)) {
-      return;
+    if (await this.trySeekExistingQueue(ctx, req, token, metadata, options?.startAtSec)) {
+      return false;
     }
+    // A new queue is coming, so the previous one must not finish filling over it.
+    delete ctx.metadata.queueFillToken;
 
     this.prefetchOnDemandSource(ctx, req, type);
 
@@ -158,19 +215,29 @@ export class PlayRequestService {
       ctx,
       req,
       type,
+      token,
       metadata,
       options?.startAtSec,
     );
-    if (fastStarted) {
-      return;
+    if (fastStarted !== 'no') {
+      return fastStarted === 'building';
     }
 
-    const queueBuild = await this.rebuildQueue(ctx, req, metadata);
+    const queueBuild = await this.rebuildQueue(ctx, req, metadata, { applyToken: token });
     if (!queueBuild) {
       this.deps.log.debug('queue build skipped; request superseded', { zoneId: ctx.id, uri: req.uri });
-      return;
+      return false;
     }
-    await this.startFromCurrentQueueItem(ctx, req, queueBuild, options?.startAtSec);
+    if (this.startAborted.has(token)) {
+      this.deps.log.debug('playback not started; zone stopped while the queue was built', {
+        zoneId: ctx.id,
+        uri: req.uri,
+      });
+      this.deps.audioManager.clearPlayRequest(ctx.id);
+      return false;
+    }
+    await this.startFromCurrentQueueItem(ctx, req, queueBuild, token, options?.startAtSec);
+    return false;
   }
 
   private prefetchOnDemandSource(ctx: ZoneContext, req: ResolvedPlayRequest, requestType: string): void {
@@ -207,6 +274,7 @@ export class PlayRequestService {
   private async trySeekExistingQueue(
     ctx: ZoneContext,
     req: ResolvedPlayRequest,
+    token: string,
     _metadata?: PlaybackMetadata,
     startAtSec?: number,
   ): Promise<boolean> {
@@ -253,7 +321,7 @@ export class PlayRequestService {
       if (!this.deps.audioHelpers.isRadioAudiopath(current.audiopath, current.audiotype)) {
         this.deps.notifier.notifyQueueUpdated(ctx.id, ctx.queue.items.length);
       }
-    } else {
+    } else if (this.isCurrentRequest(ctx, token)) {
       this.deps.audioManager.clearPlayRequest(ctx.id);
       this.handleUnplayableSource(ctx, current.audiopath);
     }
@@ -263,8 +331,8 @@ export class PlayRequestService {
   private async rebuildQueue(
     ctx: ZoneContext,
     req: ResolvedPlayRequest,
-    metadata?: PlaybackMetadata,
-    options?: { applyToken?: string },
+    metadata: PlaybackMetadata | undefined,
+    options: { applyToken: string },
   ): Promise<QueueBuildResult | null> {
     const queueBuild = await buildQueueForRequest({
       request: {
@@ -300,7 +368,7 @@ export class PlayRequestService {
         incoming: metadata,
       }),
     });
-    if (options?.applyToken && this.queueBuildTokens.get(ctx.id) !== options.applyToken) {
+    if (!this.isCurrentRequest(ctx, options.applyToken)) {
       return null;
     }
     this.deps.log.debug('queue build resolved', {
@@ -322,6 +390,8 @@ export class PlayRequestService {
       authority: ctx.queue.authority,
     });
     ctx.queueController.setItems(queueItems, clampedIndex);
+    // Undo belongs to edits of the list it was recorded on, not to the one that replaces it.
+    delete ctx.metadata.queueUndoStack;
     ctx.metadata.queueShuffled = false;
     const immediateCurrent = ctx.queueController.current();
     if (immediateCurrent && !hasSlowStreamResolution(req.provider)) {
@@ -380,11 +450,12 @@ export class PlayRequestService {
     ctx: ZoneContext,
     req: ResolvedPlayRequest,
     requestType: string,
+    token: string,
     metadata?: PlaybackMetadata,
     startAtSec?: number,
-  ): Promise<boolean> {
+  ): Promise<'no' | 'done' | 'building'> {
     if (requestType === 'linein' || req.isRadio) {
-      return false;
+      return 'no';
     }
     // MA-sink: MA owns the queue, so we don't need to expand the parent
     // container locally before firing play_media. Fire immediately and let
@@ -394,14 +465,14 @@ export class PlayRequestService {
     const hasMaOutput = ctx.outputs.some((output) => output.type === 'musicassistant');
     const maSinkFastPath = req.isMusicAssistant && hasMaOutput;
     if (!maSinkFastPath && !isBridgeQueueService(req.provider)) {
-      return false;
+      return 'no';
     }
     if (requestType !== 'serviceplay') {
-      return false;
+      return 'no';
     }
     const audiopath = req.parentContext?.startItem ?? req.queueAudiopath;
     if (!audiopath || !this.isTrackAudiopath(audiopath)) {
-      return false;
+      return 'no';
     }
     this.setQueueAuthorityForRequest(ctx, req);
     const session = await this.deps.startQueuePlayback(
@@ -421,8 +492,11 @@ export class PlayRequestService {
       },
       { skipExternalStop: true, startAtSec },
     );
+    if (!this.isCurrentRequest(ctx, token)) {
+      return 'done';
+    }
     if (!session) {
-      return false;
+      return 'no';
     }
     // MA-sink owns its queue server-side and mirrors it back via the
     // MusicAssistantStateController. Skip the local rebuildQueue: it would
@@ -430,17 +504,12 @@ export class PlayRequestService {
     // resulting buildQueueItemPlaybackPatch would overwrite MA's authoritative
     // title/artist/album with whatever our local queue snapshot resolved to.
     if (maSinkFastPath) {
-      return true;
+      return 'done';
     }
-    const token = `${Date.now()}_${Math.random().toString(16).slice(2)}`;
-    this.queueBuildTokens.set(ctx.id, token);
     void this.rebuildQueue(ctx, req, metadata, { applyToken: token })
       .then((queueBuild) => {
         if (!queueBuild) {
           return;
-        }
-        if (this.queueBuildTokens.get(ctx.id) === token) {
-          this.queueBuildTokens.delete(ctx.id);
         }
         const current = ctx.queueController.current();
         const currentAudiopath = current?.audiopath ?? ctx.state.audiopath ?? '';
@@ -479,8 +548,9 @@ export class PlayRequestService {
           audiopath,
           error: error instanceof Error ? error.message : String(error),
         });
-      });
-    return true;
+      })
+      .finally(() => this.finishRequest(ctx.id, token));
+    return 'building';
   }
 
   private setQueueAuthorityForRequest(ctx: ZoneContext, req: ResolvedPlayRequest): void {
@@ -494,6 +564,7 @@ export class PlayRequestService {
     ctx: ZoneContext,
     req: ResolvedPlayRequest,
     buildResult: QueueBuildResult,
+    token: string,
     startAtSec?: number,
   ): Promise<void> {
     let current = ctx.queueController.current();
@@ -541,6 +612,10 @@ export class PlayRequestService {
         if (!req.isRadio) {
           this.deps.notifier.notifyQueueUpdated(ctx.id, ctx.queue.items.length);
         }
+        return;
+      }
+      if (!this.isCurrentRequest(ctx, token) || this.startAborted.has(token)) {
+        // A newer request owns the queue, or the zone was stopped; do not walk on from here.
         return;
       }
 

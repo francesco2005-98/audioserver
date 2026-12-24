@@ -1,10 +1,12 @@
 import type { SoloistPairingState } from '@/ports/SoloistAdminPort';
 import { createLogger } from '@/shared/logging/logger';
 import fsp from 'node:fs/promises';
+import { networkInterfaces } from 'node:os';
 import path from 'node:path';
 import {
   accountPairingStore,
   hasStoredSession,
+  ifaceFilterActive,
   promotePairedStore,
   signedInSpotifyId,
   startPairing,
@@ -31,6 +33,8 @@ type Entry = SoloistPairingState & {
   cancelled?: boolean;
   /** When the attempt finished, for the TTL above. */
   settledAt?: number;
+  /** Resolves once the attempt holds nothing any more: no process, and no hands on the directory. */
+  finished?: Promise<void>;
 };
 
 const pairingByAccount = new Map<string, Entry>();
@@ -44,7 +48,7 @@ export function pairingSnapshot(accountId: string): SoloistPairingState | null {
     pairingByAccount.delete(accountId);
     return null;
   }
-  const { handle: _handle, cancelled: _cancelled, settledAt: _settledAt, ...state } = entry;
+  const { handle: _handle, cancelled: _cancelled, settledAt: _settledAt, finished: _finished, ...state } = entry;
   return state;
 }
 
@@ -96,13 +100,61 @@ export async function startAccountPairing(params: {
     deviceName,
     expiresAt: Date.now() + timeoutMs,
   };
+  let finish = (): void => undefined;
+  entry.finished = new Promise((resolve) => {
+    finish = resolve;
+  });
   pairingByAccount.set(accountId, entry);
   log.info('soloist account pairing started', { accountId, deviceName, timeoutMs });
 
+  // The image filters container addresses out. Warn only when that filter is not
+  // there, because then Soloist really can announce the bridge instead of the LAN.
+  if (pairingSeesVirtualNetworks() && !ifaceFilterActive()) {
+    entry.notice = 'virtual_networks';
+    log.warn('soloist may announce a container address instead of the LAN', { accountId });
+  }
+
+  // Both attempts sign in to the same directory, and the last thing an attempt does is throw that
+  // directory away — which, a moment later, would be this one's.
+  await existing?.finished;
   // A directory left behind by an attempt nobody finished has a device identity of its own and a
   // lock that may still be held; the next attempt starts from nothing.
   await fsp.rm(path.dirname(store.data), { recursive: true, force: true }).catch(() => undefined);
-  const handle = startPairing({ store, apiKey, deviceName });
+  if (entry.cancelled) {
+    // Called off before there was a process to stop. Starting one now would leave a device in the
+    // app that nobody is waiting behind and nothing would ever take down.
+    finish();
+    return pairingSnapshot(accountId) ?? { state: 'idle' };
+  }
+  // This server already listens on UDP 5353 for its own discovery, with the
+  // socket shared. Probing that port exclusively reports it taken and would
+  // refuse a pairing Soloist can still announce. Soloist itself says when the
+  // port is actually closed to it.
+  let mdnsReady = false;
+  let mdnsGaveUp = false;
+  let mdnsTimer: ReturnType<typeof setTimeout> | undefined;
+  const handle = startPairing({
+    store,
+    apiKey,
+    deviceName,
+    onLine: (line) => {
+      const verdict = soloistMdnsLine(line);
+      if (verdict === 'ready') {
+        mdnsReady = true;
+        if (mdnsTimer) clearTimeout(mdnsTimer);
+        mdnsTimer = undefined;
+        return;
+      }
+      if (verdict !== 'blocked' || mdnsReady || mdnsTimer) return;
+      mdnsTimer = setTimeout(() => {
+        if (entry.state !== 'pairing' || mdnsReady) return;
+        mdnsGaveUp = true;
+        log.warn('soloist cannot advertise: mdns init failed', { accountId });
+        entry.handle?.stop();
+      }, 3_000);
+      mdnsTimer.unref?.();
+    },
+  });
   entry.handle = handle;
   const giveUp = setTimeout(() => {
     if (entry.state !== 'pairing') {
@@ -114,8 +166,9 @@ export async function startAccountPairing(params: {
   }, timeoutMs);
   giveUp.unref?.();
 
-  void handle.done.then(async (code) => {
+  const conclude = async (code: number | null): Promise<void> => {
     clearTimeout(giveUp);
+    if (mdnsTimer) clearTimeout(mdnsTimer);
     entry.handle = undefined;
     // The exit code is not the answer — a run told to stop exits the same way a paired one does.
     // What settles it is whether a session is there now, which is the thing being asked for.
@@ -153,12 +206,49 @@ export async function startAccountPairing(params: {
       settle(entry, 'idle');
       return;
     }
+    if (mdnsGaveUp) {
+      settle(entry, 'failed');
+      entry.error = 'discovery_busy';
+      return;
+    }
     settle(entry, 'failed');
     entry.error = handle.fault() ?? (code === null ? 'not_started' : 'no_session');
     log.warn('soloist account pairing produced no session', { accountId, code, error: entry.error });
-  });
+  };
+  void handle.done
+    .then(conclude)
+    .catch((error) => {
+      settle(entry, 'failed');
+      entry.error = 'no_session';
+      log.warn('soloist account pairing could not be concluded', {
+        accountId,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    })
+    .finally(finish);
 
   return pairingSnapshot(accountId) as SoloistPairingState;
+}
+
+// Same set the serial resolver skips: bridges and container links, plus the
+// link-local p2p interfaces Soloist has been seen to announce instead of the LAN.
+const VIRTUAL_INTERFACE =
+  /^(docker|br-|veth|virbr|cni|flannel|cali|vxlan|tun|tap|wg|zt|tailscale|lxc|podman|p2p)/i;
+
+/** True when this machine has a container or bridge interface Soloist might announce. */
+export function pairingSeesVirtualNetworks(): boolean {
+  try {
+    return Object.keys(networkInterfaces()).some((name) => VIRTUAL_INTERFACE.test(name));
+  } catch {
+    return false;
+  }
+}
+
+/** What Soloist just said about its own announcement, if this line is about that. */
+export function soloistMdnsLine(line: string): 'ready' | 'blocked' | null {
+  if (/mdns created successfully/i.test(line)) return 'ready';
+  if (/Failed to initialize mdns/i.test(line)) return 'blocked';
+  return null;
 }
 
 /** Spotify ids are matched without regard to case, and `ü` is `ü` however it was composed. */
@@ -177,4 +267,13 @@ export function cancelAccountPairing(accountId: string): void {
   entry.handle = undefined;
   settle(entry, 'idle');
   log.info('soloist account pairing cancelled', { accountId });
+}
+
+/** Take every device down that is still waiting to be picked. Nothing else would when we stop. */
+export async function cancelAllPairings(): Promise<void> {
+  const leaving = [...pairingByAccount.values()].map((entry) => entry.finished);
+  for (const accountId of pairingByAccount.keys()) {
+    cancelAccountPairing(accountId);
+  }
+  await Promise.all(leaving);
 }

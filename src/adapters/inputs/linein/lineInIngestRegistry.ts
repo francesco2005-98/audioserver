@@ -51,15 +51,20 @@ export class LineInIngestRegistry {
       bytesIn: 0,
       format: options.format,
       stop: (reason?: string) => {
-        if (!this.sessions.has(inputId)) {
+        // This session, not whichever holds the input now: a sender that reconnected before its old
+        // socket was gone would otherwise be ended by that socket finally closing.
+        if (this.sessions.get(inputId) !== session) {
           return;
         }
         this.sessions.delete(inputId);
+        source.off('data', onData);
         try {
           source.unpipe(stream);
         } catch {
           /* ignore */
         }
+        // Whatever the old sender still pushes is let through to nobody rather than piled up.
+        source.resume();
         stream.end();
         this.notifyStopped(session, reason);
         if (reason) {

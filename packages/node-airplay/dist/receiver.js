@@ -149,7 +149,15 @@ export class AirPlayReceiver {
                 }
                 const body = buffer.subarray(headerEnd + 4, headerEnd + 4 + length);
                 buffer = buffer.subarray(headerEnd + 4 + length);
-                this.handleRequest(socket, session, lines[0] ?? '', headers, Buffer.from(body));
+                try {
+                    this.handleRequest(socket, session, lines[0] ?? '', headers, Buffer.from(body));
+                }
+                catch {
+                    // The sender controls every byte here (a wrapped AES key, a codec line);
+                    // a request we cannot process ends its connection, never the process.
+                    socket.destroy();
+                    return;
+                }
             }
         });
         socket.on('close', () => {
@@ -224,7 +232,7 @@ export class AirPlayReceiver {
                 this.reply(socket, cseq, extra);
                 return;
             case 'SETUP':
-                void this.handleSetup(socket, session, headers, cseq, extra);
+                this.handleSetup(socket, session, headers, cseq, extra).catch(() => socket.destroy());
                 return;
             case 'RECORD':
                 this.onEvent({ type: 'play' });
@@ -267,6 +275,9 @@ export class AirPlayReceiver {
         if (session.alac) {
             session.decoder = new AlacDecoder(session.alac);
         }
+        // A new stream numbers its packets from anywhere; the old position is not a gap.
+        this.lastSeq = -1;
+        this.lastTs = -1;
     }
     async handleSetup(socket, session, headers, cseq, extra) {
         const transport = headers.get('transport') ?? '';
@@ -279,9 +290,34 @@ export class AirPlayReceiver {
         const audio = createSocket({ type: 'udp4', reuseAddr: true });
         const control = createSocket({ type: 'udp4', reuseAddr: true });
         const timing = createSocket({ type: 'udp4', reuseAddr: true });
-        audio.on('message', (msg) => this.onAudio(session, msg));
-        control.on('message', (msg) => this.onControl(session, msg));
-        await Promise.all([bind(audio), bind(control), bind(timing)]);
+        // A packet that cannot be decrypted or decoded is a lost packet, not a crash.
+        const guarded = (handle) => (msg) => {
+            try {
+                handle(msg);
+            }
+            catch {
+                this.counters.undecodable += 1;
+            }
+        };
+        audio.on('message', guarded((msg) => this.onAudio(session, msg)));
+        control.on('message', guarded((msg) => this.onControl(session, msg)));
+        const closeAll = () => [audio, control, timing].forEach((entry) => entry.close());
+        try {
+            await Promise.all([bind(audio), bind(control), bind(timing)]);
+        }
+        catch (err) {
+            closeAll();
+            throw err;
+        }
+        // The sender may have gone while the ports were being bound.
+        if (this.sessions.get(socket) !== session) {
+            closeAll();
+            return;
+        }
+        // A repeated SETUP replaces the previous ports.
+        session.audio?.close();
+        session.control?.close();
+        session.timing?.close();
         session.audio = audio;
         session.control = control;
         session.timing = timing;

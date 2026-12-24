@@ -37,6 +37,7 @@ export class ZoneStore {
   private ordered: ApiZoneState[] = [];
   private readonly listeners = new Set<ZoneStoreListener>();
   private readonly collectionListeners = new Set<CollectionListener>();
+  private readonly sceneListeners = new Set<() => void>();
 
   /** The current zones, ordered by id so the UI never reshuffles on an update. */
   get snapshot(): ApiZoneState[] {
@@ -61,6 +62,14 @@ export class ZoneStore {
     this.collectionListeners.add(listener);
     return () => {
       this.collectionListeners.delete(listener);
+    };
+  }
+
+  /** Notified when the server's scenes changed. They belong to no zone, so they carry no id. */
+  subscribeScenes(listener: () => void): () => void {
+    this.sceneListeners.add(listener);
+    return () => {
+      this.sceneListeners.delete(listener);
     };
   }
 
@@ -97,6 +106,12 @@ export class ZoneStore {
         // full zone.changed instead.
         this.zones.set(id, { ...current, position });
         this.publish();
+        return;
+      }
+      case 'scenes.changed': {
+        for (const listener of this.sceneListeners) {
+          listener();
+        }
         return;
       }
       default: {

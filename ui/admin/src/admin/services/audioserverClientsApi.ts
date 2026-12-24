@@ -1,5 +1,5 @@
 import { API_BASE, authHeaders, credentialsMode } from '../config/apiConfig';
-import { requestJson } from './http';
+import { emitAuthReset, requestJson } from './http';
 
 /**
  * Speakers running Audioserver Client.
@@ -231,6 +231,7 @@ export class AudioserverClientError extends Error {
 }
 
 async function parseError(res: Response): Promise<never> {
+  if (res.status === 401) emitAuthReset();
   const body = await res.json().catch(() => null);
   const code = typeof body?.error === 'string' ? body.error : `http-${res.status}`;
   const clientIds = Array.isArray(body?.clientIds) ? body.clientIds.filter((id: unknown) => typeof id === 'string') : [];

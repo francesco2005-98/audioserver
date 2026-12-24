@@ -24,6 +24,37 @@ const SEEK_ALLOWED_TIMEOUT_MS = 10_000;
 const SEEK_GRACE_MS = 3000;
 /** How long a stopped run gets to actually let go of its store before the next track gives up. */
 const STORE_RELEASE_TIMEOUT_MS = 5000;
+/** How close to the end a pause still counts as the track being over, not a listener pausing. */
+const END_PAUSE_MS = 1500;
+
+/**
+ * Whether this report means the track we asked for is over.
+ *
+ * A pause in the middle is not the end: the listener asked for it, and the room has to stay on
+ * this track. A pause on the last moment is the engine sitting at the end instead of exiting,
+ * which `--single-track` used to do for us by going away.
+ */
+export function trackFinished(event: SoloistStateEvent, uri: string, wasActive: boolean): boolean {
+  if (!wasActive) {
+    return false;
+  }
+  const got = event.item?.uri;
+  if (got && got !== uri) {
+    return true;
+  }
+  if (event.status === 'stopped' || event.status === 'idle') {
+    return true;
+  }
+  const duration = event.item?.decorations?.playback?.duration_ms;
+  const position = event.position?.position_ms;
+  return (
+    event.status === 'paused' &&
+    typeof duration === 'number' &&
+    typeof position === 'number' &&
+    duration > 0 &&
+    position >= duration - END_PAUSE_MS
+  );
+}
 
 /** Why a track could not be started, in terms the screen can turn into a sentence. */
 export type TrackRunFailure =
@@ -55,11 +86,10 @@ export type TrackRunStart =
 /**
  * One track, one engine run.
  *
- * `--single-track` restores an account's stored session without advertising anything, plays the
- * one URI with shuffle and repeat off, and exits when it is done. Everything that used to have to
- * be inferred about a track's end follows from that: the process exiting is the end, a foreign
- * track appearing is the engine wandering off in the moment before it exits, and nobody can pause
- * or skip a run that no Spotify app can see.
+ * The run is a Connect device under the room's name, so the Spotify app can show the player
+ * that is actually sounding. `--single-track` would play the URI and then exit, and it turns
+ * discovery off, which is why a room could be playing and still be absent from the app. The URI
+ * is handed over the control channel instead, and the process is stopped when the track is over.
  *
  * It plays into the zone's own sound card, so the pacing, the format and the room are unchanged —
  * only what is on the other end of the card is new on every track.
@@ -106,6 +136,8 @@ export class SoloistTrackRun {
     seekPositionMs: number;
     env: Record<string, string>;
     onEnd: (end: TrackRunEnd) => void;
+    /** Gives up on a start nobody is waiting for any more; the store is free once this resolves. */
+    signal?: AbortSignal;
   }): Promise<TrackRunStart> {
     const { zoneId, uri, accountId, apiKey, deviceName, seekPositionMs } = params;
     if (!accountId) {
@@ -127,10 +159,13 @@ export class SoloistTrackRun {
       return { ok: false, failure: 'no_port' };
     }
 
+    if (params.signal?.aborted) {
+      return { ok: false, failure: 'no_start' };
+    }
+
     const handle = startSingleTrack({
       zoneId,
       store,
-      uri,
       apiKey,
       deviceName,
       wsPort,
@@ -138,6 +173,14 @@ export class SoloistTrackRun {
     });
 
     const ws = new SoloistWsClient(zoneId, wsPort);
+    // Everything below waits on the control channel. A process that has gone will not answer it, so
+    // closing it here is what keeps a refused store from costing the room half a minute.
+    void handle.done.then(() => ws.close());
+    const abort = (): void => {
+      handle.stop();
+      ws.close();
+    };
+    params.signal?.addEventListener('abort', abort, { once: true });
     /**
      * Give up on this run, and do not leave its store locked behind.
      *
@@ -150,9 +193,9 @@ export class SoloistTrackRun {
      * start otherwise.
      */
     const fail = async (failure: TrackRunFailure): Promise<TrackRunStart> => {
+      params.signal?.removeEventListener('abort', abort);
       handle.stop();
       ws.close();
-      const fault = handle.fault();
       await Promise.race([
         handle.done,
         new Promise((resolve) => {
@@ -160,6 +203,8 @@ export class SoloistTrackRun {
           timer.unref?.();
         }),
       ]);
+      // After the wait, because what the engine says about it comes with its last output.
+      const fault = handle.fault();
       return {
         ok: false,
         failure: fault === 'unpaired' ? 'no_session' : (fault ?? failure),
@@ -170,6 +215,13 @@ export class SoloistTrackRun {
       return fail('no_start');
     }
     if (!(await ws.waitUntilReady(START_TIMEOUT_MS))) {
+      return fail('no_start');
+    }
+    // Without this, `play` is a request to whichever device currently holds the account.
+    if (!ws.activate() || !(await ws.waitUntilActive())) {
+      return fail('no_start');
+    }
+    if (!ws.play(uri)) {
       return fail('no_start');
     }
 
@@ -184,6 +236,7 @@ export class SoloistTrackRun {
 
     // Only now is what the engine renders this track's audio, so only now does anything listen to
     // what it reports.
+    params.signal?.removeEventListener('abort', abort);
     run.watch();
     log.info('soloist is playing a track for this zone', { zoneId, uri, accountId });
     return { ok: true, run };
@@ -256,6 +309,7 @@ export class SoloistTrackRun {
         }
         settled = true;
         this.ws.off('event', onEvent);
+        this.ws.off('closed', onExit);
         clearTimeout(timer);
         resolve(ok);
       };
@@ -284,7 +338,7 @@ export class SoloistTrackRun {
       // A run that exits before it plays has failed, whatever its exit code says; waiting out the
       // whole budget for a process that is already gone helps nobody.
       const onExit = (): void => finish(false);
-      void this.handle.done.then(onExit, () => undefined);
+      this.ws.once('closed', onExit);
       const timer = setTimeout(() => finish(false), START_TIMEOUT_MS);
       this.ws.on('event', onEvent);
     });
@@ -334,8 +388,11 @@ export class SoloistTrackRun {
       const finish = (ok: boolean): void => {
         clearTimeout(timer);
         this.ws.off('event', onEvent);
+        this.ws.off('closed', onClosed);
         resolve(ok);
       };
+      const onClosed = (): void => finish(false);
+      this.ws.once('closed', onClosed);
       const onEvent = (event: SoloistStateEvent): void => {
         this.readActions(event);
         if (this.seekAllowed) {
@@ -352,8 +409,11 @@ export class SoloistTrackRun {
       const finish = (ok: boolean): void => {
         clearTimeout(timer);
         this.ws.off('event', onEvent);
+        this.ws.off('closed', onClosed);
         resolve(ok);
       };
+      const onClosed = (): void => finish(false);
+      this.ws.once('closed', onClosed);
       const onEvent = (event: SoloistStateEvent): void => {
         const positionMs = event.position?.position_ms;
         if (typeof positionMs !== 'number') {
@@ -402,18 +462,12 @@ export class SoloistTrackRun {
       if (typeof event.position?.position_ms === 'number') {
         this.position = event.position.position_ms;
       }
-      const uri = event.item?.uri;
-      if (uri && uri !== this.uri) {
-        log.debug('the engine wandered off; this track is over', {
-          zoneId: this.zoneId,
-          uri: this.uri,
-          wentTo: uri,
-        });
-        void this.stop('ended');
-        return;
-      }
       if (event.is_active === true) {
         this.wasActive = true;
+      }
+      if (trackFinished(event, this.uri, this.wasActive)) {
+        log.debug('the engine finished this track', { zoneId: this.zoneId, uri: this.uri });
+        void this.stop('ended');
         return;
       }
       // Only a `device_changed` is a device changing hands. Every other report carries the flag as

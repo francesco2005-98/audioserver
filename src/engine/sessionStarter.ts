@@ -1,5 +1,5 @@
 import { PassThrough } from 'node:stream';
-import { FFMPEG_LOW_LATENCY_ARGS } from '@/engine/ffmpegArgs';
+import { FFMPEG_RAW_PCM_ARGS } from '@/engine/ffmpegArgs';
 import { PcmDspStage } from '@/engine/pcmDsp';
 import type { AudioSession } from '@/engine/audioSession';
 
@@ -106,12 +106,12 @@ export class SessionStarter {
     // When pacing is enabled, apply -re so ffmpeg throttles to real-time. Without it,
     // ffmpeg may read from the upstream pipe as fast as possible which makes the
     // Sendspin timestamps run ahead of wall clock and causes the client to speed up.
-    // The low-latency-args include -probesize 32k -analyzeduration 0 even though the
+    // The raw-PCM args include -probesize 32 -analyzeduration 0 even though the
     // format is explicitly specified via -f. This is intentional: even with an explicit
     // format, ffmpeg still runs an analyze phase that buffers ~1.1 s of PCM before
     // producing any output. Setting analyzeduration=0 reduces that to ~50 ms.
     const inputArgs = [
-      ...FFMPEG_LOW_LATENCY_ARGS,
+      ...FFMPEG_RAW_PCM_ARGS,
       ...(paceInput ? ['-re'] : []),
       '-f', fmt,
       '-ar', String(sr),
@@ -147,6 +147,11 @@ export class SessionStarter {
     stream.pipe(pcmBridge, { end: false });
     pcmBridge.pipe(encInput, { end: false });
 
+    const busDepth = fmt === 's16le' ? 16 : fmt === 's24le' ? 24 : fmt === 's32le' ? 32 : null;
+    s.busSettings = busDepth
+      ? { ...s.outputSettings, sampleRate: sr, channels: ch, pcmBitDepth: busDepth }
+      : null;
+
     s.pipeSource.onEndOrClose(() => {
       try { stream.unpipe(pcmBridge); } catch { /* ignore */ }
       if (!s.crossfadeActive && !s.ending) encInput.end();
@@ -156,7 +161,8 @@ export class SessionStarter {
         zoneId: s.zoneId,
         message: err instanceof Error ? err.message : String(err),
       });
-      encInput.destroy();
+      // Mid-crossfade the encoder is already being fed by the next track.
+      if (!s.crossfadeActive) encInput.destroy();
     });
 
     s.startTs = Date.now();

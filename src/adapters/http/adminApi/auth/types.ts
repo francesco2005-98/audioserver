@@ -3,6 +3,8 @@ export type AdminServerSession = {
   username: string;
   createdAt: number;
   expiresAt: number;
+  /** Who vouched for the credentials. Absent on sessions stored by older versions. */
+  source?: 'local' | 'loxone';
 };
 
 export type HashAlgorithm = 'SHA1' | 'SHA256';

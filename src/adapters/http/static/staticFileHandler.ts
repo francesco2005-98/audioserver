@@ -42,6 +42,10 @@ export class StaticFileHandler {
       res.writeHead(200, {
         'Content-Type': getMimeType(target),
         'Cache-Control': this.cacheControlFor(relative, target),
+        // Serve files strictly as their declared type: a browser must not sniff an
+        // uploaded asset under public/ (e.g. an alert in /alerts/cache) into HTML or a
+        // script and run it on this origin.
+        'X-Content-Type-Options': 'nosniff',
       });
       res.end(data);
     } catch (error) {

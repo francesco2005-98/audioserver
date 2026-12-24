@@ -65,7 +65,10 @@ async function proxyFromHttp(
       coverUnavailable(res);
       return;
     }
-    const upstreamLength = response.headers.get('content-length');
+    // fetch() has already decompressed the body, so a compressed one's length no longer fits.
+    const upstreamLength = response.headers.has('content-encoding')
+      ? null
+      : response.headers.get('content-length');
     res.writeHead(200, {
       ...headers,
       'Content-Type': response.headers.get('content-type') ?? 'image/jpeg',
@@ -85,6 +88,11 @@ async function proxyFromHttp(
         res.destroy(error as Error);
       }
     });
+    if (res.destroyed) {
+      stream.destroy();
+      return;
+    }
+    res.once('close', () => stream.destroy());
     stream.pipe(res);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

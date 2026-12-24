@@ -51,10 +51,11 @@ export function mapPlaybackState(state: string | null | undefined): ZoneState['m
   return 'stop';
 }
 
+/** Music Assistant's repeat mode as Loxone numbers it: 1 repeats the queue, 3 the track. */
 export function mapRepeatMode(mode: string | null | undefined): number {
   const token = String(mode ?? '').toLowerCase();
-  if (token === 'one' || token === 'track') return 1;
-  if (token === 'all' || token === 'queue') return 2;
+  if (token === 'one' || token === 'track') return 3;
+  if (token === 'all' || token === 'queue') return 1;
   return 0;
 }
 

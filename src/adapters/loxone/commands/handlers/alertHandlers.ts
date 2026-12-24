@@ -25,7 +25,10 @@ export function createAlertHandlers(alerts: AlertsPort) {
 async function audioGroupedAlertImpl(alerts: AlertsPort, command: string) {
   const parts = splitCommand(command);
   const type = (parts[2] ?? '').toLowerCase();
-  const offIndex = parts.findIndex((part) => part === 'off' || part === 'stop');
+  // An announcement carries free text, and "stop" is a perfectly good one.
+  const offIndex = parts.findIndex(
+    (part, index) => (part === 'off' || part === 'stop') && (type !== 'tts' || index === 3),
+  );
   const hasOff = offIndex !== -1;
   const zonesIndex = hasOff ? offIndex + 1 : 3;
   const zonesPart = parts[zonesIndex] ?? '';
@@ -77,6 +80,15 @@ export async function audioCfgUploadAudiouploadAdd(command: string, payload?: Bu
   if (!payload?.length) {
     log.warn('upload rejected: missing payload', { filename });
     return buildResponse(command, 'audioupload', { success: false, error: 'missing-payload' });
+  }
+
+  if (!hasAllowedAlertExtension(filename)) {
+    // This endpoint is reachable on the LAN gateway without authentication, and whatever
+    // it writes lands under public/alerts/cache, which the static handler serves back by
+    // extension. An uploaded .html/.svg/.js would then execute on the admin origin, so the
+    // upload is confined to audio files — the only thing an alert sound ever needs to be.
+    log.warn('upload rejected: disallowed file type', { filename });
+    return buildResponse(command, 'audioupload', { success: false, error: 'invalid-filename' });
   }
 
   const target = resolveUploadPath(filename);
@@ -192,6 +204,29 @@ async function audioPlayEventFileImpl(alerts: AlertsPort, command: string) {
   return buildResponse(command, 'groupalert', [result]);
 }
 
+/** Audio containers an alert/upload may carry. Anything else (markup, scripts, images) is
+ *  refused so the public cache cannot be turned into a content-injection surface. */
+const ALLOWED_ALERT_EXTENSIONS = new Set([
+  '.mp3',
+  '.m4a',
+  '.m4b',
+  '.mp4',
+  '.aac',
+  '.ogg',
+  '.oga',
+  '.opus',
+  '.wav',
+  '.flac',
+  '.aiff',
+  '.aif',
+]);
+
+/** True when the (last) path segment ends in an allowed audio extension. */
+export function hasAllowedAlertExtension(filename: string): boolean {
+  const name = safeDecode(filename).split('/').pop() ?? '';
+  return ALLOWED_ALERT_EXTENSIONS.has(path.extname(name).toLowerCase());
+}
+
 function resolveUploadPath(input: string): string | null {
   const safeSegments = input
     .split('/')
@@ -204,7 +239,7 @@ function resolveUploadPath(input: string): string | null {
   }
 
   const candidate = path.resolve(alertsCacheRoot, ...safeSegments);
-  if (!candidate.startsWith(alertsCacheRoot)) {
+  if (!candidate.startsWith(`${alertsCacheRoot}${path.sep}`)) {
     return null;
   }
   return candidate;

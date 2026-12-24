@@ -27,7 +27,9 @@ import {
 import { useGlobalAlert } from '../components/GlobalAlert';
 import InlineState from '../components/InlineState';
 import Modal from '../components/Modal';
+import UsersSection from './UsersSection';
 import { copyText } from '../utils/clipboard';
+import { serverOrigin } from '../config/apiConfig';
 import type { RootConfig } from '../types/config';
 
 type ConfigResponse = { config: RootConfig };
@@ -252,7 +254,8 @@ export default function AccessView(): JSX.Element {
     if (id === 'webdav' && webdavEnabled) {
       // Shown so the address can be pasted straight into Finder's "Connect to
       // Server" or mapped as a drive in Explorer.
-      const davUrl = `${window.location.protocol}//${window.location.host}/dav/`;
+      // The server being administered, which can be a peer rather than the one serving this page.
+      const davUrl = `${serverOrigin()}/dav/`;
       return (
         <div className="access-url" title={davUrl}>
           <code className="access-url__text">{davUrl}</code>
@@ -385,6 +388,8 @@ export default function AccessView(): JSX.Element {
           );
         })}
       </div>
+
+      <UsersSection />
 
       {brokerOpen && mqtt ? (
         <Modal

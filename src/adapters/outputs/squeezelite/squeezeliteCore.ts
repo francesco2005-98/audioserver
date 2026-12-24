@@ -267,7 +267,9 @@ export class SqueezeliteCore {
         if (!matcher(player)) return;
         finished = true;
         clearTimeout(timeout);
-        unsubscribe();
+        // Not from inside the event: the server walks its live subscriber list, and removing
+        // this entry made it skip the next one, such as a second zone waiting for its player.
+        queueMicrotask(unsubscribe);
         resolve(player);
       });
     });

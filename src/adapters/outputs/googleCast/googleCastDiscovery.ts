@@ -5,11 +5,19 @@ import { bestEffort } from '@/shared/bestEffort';
 
 const log = createLogger('Transport', 'GoogleCastDiscovery');
 
+/** Where a Cast device itself listens; speaker groups are advertised on other ports. */
+const CAST_DEVICE_PORT = 8009;
+
 export async function discoverGoogleCastDevices(
   timeoutMs = 8000,
   explicitHosts?: string[],
 ): Promise<GoogleCastDeviceDescriptor[]> {
-  const bonjour = new Bonjour();
+  const bonjour = new Bonjour({}, (error: unknown) => {
+    // Without a callback the library throws a failed answer from inside a socket callback.
+    log.debug('mdns response failed', {
+      message: error instanceof Error ? error.message : String(error),
+    });
+  });
   const services = new Map<string, GoogleCastDeviceDescriptor>();
   const browsers: Array<ReturnType<Bonjour['find']>> = [];
   const manualHosts = Array.from(
@@ -57,7 +65,11 @@ export async function discoverGoogleCastDevices(
       services.set(key, descriptor);
       return;
     }
-    if (!existing.address && descriptor.address) {
+    // A speaker group answers at the address of the member leading it, on a port of its own. The
+    // speaker itself is always on 8009, and that is what a zone pointed at this address plays on.
+    const replacesGroup =
+      existing.port !== CAST_DEVICE_PORT && descriptor.port === CAST_DEVICE_PORT;
+    if (replacesGroup || (!existing.address && descriptor.address)) {
       services.set(key, descriptor);
     }
   };

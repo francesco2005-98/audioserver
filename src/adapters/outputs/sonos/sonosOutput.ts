@@ -33,6 +33,7 @@ import {
   resolveSonosEndpointsByHost,
 } from '@/adapters/outputs/sonos/sonosDiscovery';
 import type { OutputPorts } from '@/adapters/outputs/outputPorts';
+import type { SonosDiscoveredDevice } from '@/ports/OutputDiscoveryPort';
 
 export interface SonosOutputConfig {
   host?: string;
@@ -128,6 +129,11 @@ const S2_CONNECTION_LOST_ERRORS = new Set([
   'InvalidState',
 ]);
 
+function isDeviceNamed(device: SonosDiscoveredDevice, name: string): boolean {
+  const wanted = name.toLowerCase();
+  return device.name?.toLowerCase() === wanted || device.roomName?.toLowerCase() === wanted;
+}
+
 function isS2ConnectionLost(err: unknown): boolean {
   return err instanceof Error && S2_CONNECTION_LOST_ERRORS.has(err.name);
 }
@@ -173,6 +179,15 @@ export class SonosOutput implements ZoneOutput {
   // URI — briefly blasting the old source at the new volume (issue #279). play() calls
   // applyPendingVolume() after Play succeeds, so the stashed value lands on the new source.
   private playInProgress = false;
+  /**
+   * Bumped by play, resume, stop, pause and dispose. A play that spends seconds on discovery or
+   * on SetAVTransportURI checks it before it presses Play on a speaker told to stop meanwhile.
+   */
+  private transportToken = 0;
+  private disposed = false;
+  private readonly manualControlUrl: boolean;
+  /** The speaker did not answer at the address we have; look it up again before the next command. */
+  private endpointsSuspect = false;
 
   constructor(
     private readonly zoneId: number,
@@ -192,6 +207,8 @@ export class SonosOutput implements ZoneOutput {
       typeof config.deviceName === 'string' && config.deviceName.trim()
         ? config.deviceName.trim()
         : null;
+    this.manualControlUrl =
+      typeof config.controlUrl === 'string' && config.controlUrl.trim().length > 0;
     if (typeof config.controlUrl === 'string' && config.controlUrl.trim().length > 0) {
       this.controlUrl = config.controlUrl.trim();
       this.renderingControlUrl = this.deriveRenderingUrl(this.controlUrl);
@@ -250,9 +267,13 @@ export class SonosOutput implements ZoneOutput {
       this.ports.outputHandlers.onOutputError(this.zoneId, 'sonos no source');
       return;
     }
+    const token = (this.transportToken += 1);
     this.playInProgress = true;
     try {
       if (await this.ports.sonosGroup.tryJoinLeader(this)) {
+        return;
+      }
+      if (token !== this.transportToken) {
         return;
       }
       const uri = this.resolveStreamUri(session);
@@ -262,7 +283,10 @@ export class SonosOutput implements ZoneOutput {
         return;
       }
       const httpStreamUri = this.withPrimeToken(this.normalizeStreamUri(uri), session);
-      const s2Played = await this.playViaS2(httpStreamUri, session);
+      const s2Played = await this.playViaS2(httpStreamUri, session, token);
+      if (token !== this.transportToken) {
+        return;
+      }
       if (s2Played) {
         // Members are pulled into the leader's Sonos group on every play, as the SOAP path below
         // does. The group can have come apart on the speakers since it was formed (used on their
@@ -279,9 +303,14 @@ export class SonosOutput implements ZoneOutput {
         return;
       }
       await this.ports.sonosGroup.syncGroupMembers(this);
-      await this.sendPlaybackWithSoap(httpStreamUri, session);
+      if (token !== this.transportToken) {
+        return;
+      }
+      await this.sendPlaybackWithSoap(httpStreamUri, session, token);
     } finally {
-      this.playInProgress = false;
+      if (token === this.transportToken) {
+        this.playInProgress = false;
+      }
       // A volume change that arrived while the transport was being swapped, including one
       // that arrived while this speaker was joining a group, is applied once that swap is done.
       void this.applyPendingVolume('play');
@@ -306,6 +335,7 @@ export class SonosOutput implements ZoneOutput {
       await this.play(session);
       return;
     }
+    this.interruptPlay();
     if (await this.tryS2Group('resume', (group) => group.play(), this.commandTimeoutMs)) {
       return;
     }
@@ -315,7 +345,14 @@ export class SonosOutput implements ZoneOutput {
     await this.runCommand('Play', this.buildPlayBody());
   }
 
+  /** A play still under way must not reach the speaker after this point. */
+  private interruptPlay(): void {
+    this.transportToken += 1;
+    this.playInProgress = false;
+  }
+
   public async stop(session: PlaybackSession | null): Promise<void> {
+    this.interruptPlay();
     if (!session?.playbackSource) {
       return;
     }
@@ -339,7 +376,7 @@ export class SonosOutput implements ZoneOutput {
   }
 
   private async applyPendingVolume(reason: string): Promise<void> {
-    if (this.volumeApplyInFlight || this.pendingVolume === null) {
+    if (this.volumeApplyInFlight || this.playInProgress || this.pendingVolume === null) {
       return;
     }
     this.volumeApplyInFlight = true;
@@ -510,6 +547,9 @@ export class SonosOutput implements ZoneOutput {
   }
 
   public dispose(): void {
+    this.disposed = true;
+    this.interruptPlay();
+    this.pendingVolume = null;
     this.ports.sonosGroup.unregister(this.zoneId);
     this.clearVolumeRetry();
     if (this.s2Client) {
@@ -631,7 +671,25 @@ export class SonosOutput implements ZoneOutput {
     }
   }
 
+  /**
+   * Forget where the speaker was after it stopped answering there.
+   *
+   * The address came from a lookup and was then kept for good, so a speaker that got a new one
+   * from the router stayed unreachable until the server was restarted.
+   */
+  private dropSuspectEndpoints(): void {
+    if (!this.endpointsSuspect || this.manualControlUrl) {
+      return;
+    }
+    this.endpointsSuspect = false;
+    this.controlUrl = undefined;
+    this.renderingControlUrl = undefined;
+    this.effectiveHost = null;
+    this.discoveredHost = null;
+  }
+
   private async ensureEndpoints(): Promise<boolean> {
+    this.dropSuspectEndpoints();
     if (this.controlUrl) {
       return true;
     }
@@ -649,6 +707,7 @@ export class SonosOutput implements ZoneOutput {
           this.applyDiscoveredEndpoints(info);
           return true;
         }
+        this.endpointsSuspect = true;
         this.log.warn('no Sonos endpoints discovered', { zoneId: this.zoneId, host });
         return false;
       })
@@ -681,6 +740,7 @@ export class SonosOutput implements ZoneOutput {
   }
 
   private async ensureHost(): Promise<string | null> {
+    this.dropSuspectEndpoints();
     if (this.effectiveHost) {
       return this.effectiveHost;
     }
@@ -703,6 +763,15 @@ export class SonosOutput implements ZoneOutput {
       timeoutMs: 1800,
     });
     if (!device?.host) {
+      return null;
+    }
+    // The search answers with any speaker when the wanted one is not there. That will do for a
+    // zone that named none, but a speaker named in the config is not replaced by another room.
+    if (this.preferredName && !isDeviceNamed(device, this.preferredName)) {
+      this.log.warn('configured Sonos speaker not found', {
+        zoneId: this.zoneId,
+        deviceName: this.preferredName,
+      });
       return null;
     }
     this.discoveredHost = device.host;
@@ -735,6 +804,9 @@ export class SonosOutput implements ZoneOutput {
   }
 
   private async ensureS2Client(): Promise<SonosClient | null> {
+    if (this.disposed) {
+      return null;
+    }
     if (this.s2Client) {
       return this.s2Client;
     }
@@ -746,14 +818,23 @@ export class SonosOutput implements ZoneOutput {
       return this.s2ClientPromise;
     }
     const host = await this.ensureHost();
-    if (!host) {
+    if (!host || this.disposed) {
       return null;
+    }
+    // Two commands can wait for the address together; only one of them connects.
+    if (this.s2Client || this.s2ClientPromise) {
+      return this.s2Client ?? (await this.s2ClientPromise) ?? null;
     }
 
     const pending = (async (): Promise<SonosClient | null> => {
       const client = new SonosClient(host, { logger: console });
       try {
         await withTimeout(client.connect(), 4000);
+        if (this.disposed) {
+          // dispose() had no client to close yet; nobody else would ever close this one.
+          await client.disconnect().catch(() => undefined);
+          return null;
+        }
         this.s2Client = client;
         void client.start().catch((err) => {
           this.log.debug('sonos s2 client stopped', {
@@ -790,9 +871,14 @@ export class SonosOutput implements ZoneOutput {
     return tracked;
   }
 
-  private async playViaS2(uri: string, session: PlaybackSession): Promise<boolean> {
+  private async playViaS2(uri: string, session: PlaybackSession, token: number): Promise<boolean> {
     const container = this.buildS2Container(session);
-    return this.tryS2Group('play', (group) => group.playStreamUrl(uri, container));
+    return this.tryS2Group('play', async (group) => {
+      // Connecting takes up to four seconds; the speaker may have been told to stop since.
+      if (token === this.transportToken) {
+        await group.playStreamUrl(uri, container);
+      }
+    });
   }
 
   /**
@@ -891,7 +977,11 @@ export class SonosOutput implements ZoneOutput {
     };
   }
 
-  private async sendPlaybackWithSoap(httpUri: string, session: PlaybackSession): Promise<void> {
+  private async sendPlaybackWithSoap(
+    httpUri: string,
+    session: PlaybackSession,
+    token: number,
+  ): Promise<void> {
     const transportUri = this.buildTransportUri(httpUri, session);
     this.log.info('sending playback command', { zoneId: this.zoneId, uri: transportUri });
     // Do not block on Stop; it can take multiple seconds when switching sources.
@@ -919,6 +1009,9 @@ export class SonosOutput implements ZoneOutput {
       return;
     }
     await delay(250);
+    if (token !== this.transportToken) {
+      return;
+    }
     if (
       !(await this.invokeActionWithRetry('Play', this.buildPlayBody(), 3, {
         retryDelayMs: 300,
@@ -1020,6 +1113,7 @@ export class SonosOutput implements ZoneOutput {
         signal: controller.signal,
       });
 
+      this.endpointsSuspect = false;
       const text = await safeReadText(response, '', {
         onError: 'debug',
         log: this.log,
@@ -1071,6 +1165,10 @@ export class SonosOutput implements ZoneOutput {
       const durationMs = Math.max(0, Date.now() - startedAt);
       const message = error instanceof Error ? error.message : String(error);
       const isAbort = error instanceof Error && error.name === 'AbortError';
+      // An HTTP error came from something at that address; only silence casts doubt on it.
+      if (!message.startsWith('HTTP ')) {
+        this.endpointsSuspect = true;
+      }
       if (isAbort && options.timeoutOk) {
         this.log.debug('Sonos request timed out; continuing', {
           action,

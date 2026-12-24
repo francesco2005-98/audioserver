@@ -8,11 +8,11 @@ import {
   importServerConfig,
   reinitializeServer,
   updateAdminUi,
-  updateComponentPackage,
   updateCrossfadeSec,
   updatePlayer,
   updateServer,
   updateGroupsConfig,
+  updateTimezone,
 } from '../services/setupApi';
 import { updateContentConfig } from '../services/contentApi';
 import { uploadEventSound } from '../services/eventSoundsApi';
@@ -24,6 +24,8 @@ import SubTabs from '../components/SubTabs';
 import AudioserverClientsSection from './AudioserverClientsSection';
 import { SubPanel, useSubPanelTransition } from '../components/SubPanel';
 import { useConfirm } from '../components/ConfirmDialog';
+import { downloadBackup, restoreBackup, waitForRestart } from '../services/backupApi';
+import { saveFile } from '../utils/saveFile';
 import { useServerControl } from '../components/ServerControl';
 import InlineState from '../components/InlineState';
 import type { OpenAiTtsFormat, RootConfig } from '../types/config';
@@ -70,6 +72,15 @@ type TtsDraft = {
 };
 
 const OPENAI_TTS_FORMATS: OpenAiTtsFormat[] = ['mp3', 'opus', 'aac', 'flac', 'wav'];
+
+const TIMEZONES: string[] = (() => {
+  const intl = Intl as unknown as { supportedValuesOf?: (key: string) => string[] };
+  try {
+    return intl.supportedValuesOf?.('timeZone') ?? [];
+  } catch {
+    return [];
+  }
+})();
 
 /**
  * Rows the user has not finished are not sent: a code without a voice, or the
@@ -178,7 +189,6 @@ export default function SetupView(): JSX.Element {
     checking: updatesChecking,
     checkedAt: updatesCheckedAt,
     recheck,
-    patchComponentLatest,
     pendingUpdatesFocus,
     clearUpdatesFocus,
   } = useUpdateCheck();
@@ -191,11 +201,12 @@ export default function SetupView(): JSX.Element {
   const [adminUiUpdating, setAdminUiUpdating] = React.useState(false);
   const [crossfadeDraft, setCrossfadeDraft] = React.useState('');
   const [crossfadeSaving, setCrossfadeSaving] = React.useState(false);
+  const [timezoneDraft, setTimezoneDraft] = React.useState('');
+  const [timezoneSaving, setTimezoneSaving] = React.useState(false);
   const [adminUiUpdatedAt, setAdminUiUpdatedAt] = React.useState<string | null>(null);
   const [adminUiUpdateRelease, setAdminUiUpdateRelease] = React.useState<string | null>(null);
   const [serverUpdating, setServerUpdating] = React.useState(false);
   const [serverUpdatedAt, setServerUpdatedAt] = React.useState<string | null>(null);
-  const [componentUpdatingByName, setComponentUpdatingByName] = React.useState<Record<string, boolean>>({});
   const [setupTab, setSetupTab] = React.useState<SetupTabKey>('config');
   const { displayed: displayedSetupTab, isLeaving: setupPanelLeaving } = useSubPanelTransition(setupTab, 200);
   const [diagnosticsCopied, setDiagnosticsCopied] = React.useState(false);
@@ -207,6 +218,8 @@ export default function SetupView(): JSX.Element {
   const [ttsAdvancedOpen, setTtsAdvancedOpen] = React.useState(false);
   const eventSoundInputRef = React.useRef<HTMLInputElement | null>(null);
   const importInputRef = React.useRef<HTMLInputElement | null>(null);
+  const backupInputRef = React.useRef<HTMLInputElement | null>(null);
+  const [backupBusy, setBackupBusy] = React.useState<'create' | 'restore' | null>(null);
   const { push: pushAlert } = useGlobalAlert();
   const { confirm } = useConfirm();
   const { resetServer } = useServerControl();
@@ -284,10 +297,12 @@ export default function SetupView(): JSX.Element {
   usePolling(pollPairing, { delay: 5000, enabled: pairingEnabled, immediate: false });
 
   // Sync config when pairing state changes (from status endpoint)
+  // One read per status answer: keyed on `data` itself, a status older than the config would have
+  // each read trigger the next until the following status poll.
+  const configPaired = Boolean(data?.config?.system?.audioserver?.paired);
   React.useEffect(() => {
     if (!status) return;
     const statusPaired = Boolean(status.paired);
-    const configPaired = Boolean(data?.config?.system?.audioserver?.paired);
     if (statusPaired === configPaired) return;
 
     let cancelled = false;
@@ -303,7 +318,7 @@ export default function SetupView(): JSX.Element {
     return () => {
       cancelled = true;
     };
-  }, [status, data]);
+  }, [status, configPaired]);
 
   const configuredMacId = data?.config?.system?.audioserver?.macId ?? '';
   const mixedGroupConfigured = data?.config?.groups?.mixedGroupEnabled;
@@ -786,39 +801,6 @@ export default function SetupView(): JSX.Element {
     );
   }
 
-  async function handleComponentUpdate(name: string, latest: string | null): Promise<void> {
-    if (!latest || componentUpdatingByName[name]) return;
-
-    const ok = await confirm({
-      title: t('setup.updates.componentUpdateConfirm'),
-      message: t('setup.updates.componentUpdateMessage', { name, version: latest }),
-      confirmLabel: t('setup.updates.update'),
-      cancelLabel: t('setup.updates.uiUpdateCancel'),
-    });
-    if (!ok) return;
-
-    setComponentUpdatingByName((prev) => ({ ...prev, [name]: true }));
-    try {
-      const result = await updateComponentPackage(name, latest);
-      await pollStatus();
-      const installedVersion = result.installed ?? latest;
-      if (installedVersion) patchComponentLatest(name, installedVersion);
-      pushAlert({
-        tone: 'success',
-        title: t('setup.updates.componentUpdatedTitle'),
-        message: t('setup.updates.componentUpdatedMessage', { name, version: result.installed ? `v${result.installed}` : t('setup.updates.updated') }),
-      });
-    } catch (err) {
-      pushAlert({
-        tone: 'error',
-        title: t('setup.updates.componentUpdateFailedTitle'),
-        message: err instanceof Error ? err.message : t('setup.updates.componentUpdateFailedDefault', { name }),
-      });
-    } finally {
-      setComponentUpdatingByName((prev) => ({ ...prev, [name]: false }));
-    }
-  }
-
   async function handleEventSoundFileUpload(file: File | null): Promise<void> {
     if (!file || eventSoundUploading) {
       return;
@@ -901,6 +883,25 @@ export default function SetupView(): JSX.Element {
       });
     } finally {
       setTtsSaving(false);
+    }
+  }
+
+  async function persistTimezone(): Promise<void> {
+    const next = timezoneDraft.trim();
+    if (!next || next === status?.timezone || timezoneSaving) return;
+    setTimezoneSaving(true);
+    try {
+      await updateTimezone(next);
+      setStatus(await fetchStatus());
+      setTimezoneDraft('');
+    } catch (err) {
+      pushAlert({
+        tone: 'error',
+        title: t('setup.server.timezoneFailedTitle'),
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setTimezoneSaving(false);
     }
   }
 
@@ -1030,14 +1031,7 @@ export default function SetupView(): JSX.Element {
   function handleExportConfig(): void {
     try {
       const blob = new Blob([JSON.stringify(data?.config ?? {}, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = `audioserver-config-${new Date().toISOString().slice(0, 10)}.json`;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(url);
+      saveFile(blob, `audioserver-config-${new Date().toISOString().slice(0, 10)}.json`);
     } catch (err) {
       pushAlert({
         tone: 'error',
@@ -1045,6 +1039,55 @@ export default function SetupView(): JSX.Element {
         message: err instanceof Error ? err.message : t('setup.actions.exportFailedDefault'),
       });
     }
+  }
+
+  async function handleCreateBackup(): Promise<void> {
+    if (backupBusy) return;
+    setBackupBusy('create');
+    try {
+      saveFile(await downloadBackup(), `audioserver-backup-${new Date().toISOString().slice(0, 10)}.json.gz`);
+    } catch (err) {
+      pushAlert({
+        tone: 'error',
+        title: t('setup.backup.createFailedTitle'),
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setBackupBusy(null);
+    }
+  }
+
+  async function handleRestoreBackup(file: File | null): Promise<void> {
+    if (!file || backupBusy) return;
+    const ok = await confirm({
+      title: t('setup.backup.restoreConfirmTitle'),
+      message: t('setup.backup.restoreConfirmMessage', { name: file.name }),
+      confirmLabel: t('setup.backup.restoreConfirmOk'),
+      cancelLabel: t('setup.updates.uiUpdateCancel'),
+      tone: 'danger',
+    });
+    if (!ok) return;
+    setBackupBusy('restore');
+    try {
+      await restoreBackup(file);
+      if (await waitForRestart()) {
+        // The accounts may be other ones now, so everything starts from the login again.
+        window.location.reload();
+        return;
+      }
+      pushAlert({
+        tone: 'error',
+        title: t('setup.backup.restoreFailedTitle'),
+        message: t('setup.backup.notBack'),
+      });
+    } catch (err) {
+      pushAlert({
+        tone: 'error',
+        title: t('setup.backup.restoreFailedTitle'),
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+    setBackupBusy(null);
   }
 
   async function handleRestart(): Promise<void> {
@@ -1166,6 +1209,44 @@ export default function SetupView(): JSX.Element {
                 <span className="setup-facts__label">{t('setup.diagnostics.runtime')}</span>
                 <span className="setup-facts__value setup-facts__value--muted">{runtimeLabel}</span>
               </div>
+              <div className="setup-facts__item">
+                <span className="setup-facts__label">{t('setup.server.rowTimezone')}</span>
+                <span className="setup-facts__value">
+                  {status?.timezone
+                    ? `${status.timezone} (UTC${status.utcOffset ?? ''})`
+                    : '—'}
+                </span>
+              </div>
+            </div>
+            <div className="setup-timezone">
+              <input
+                className="setup-timezone__input"
+                list="setup-timezones"
+                placeholder={status?.timezone ?? 'Europe/Berlin'}
+                value={timezoneDraft}
+                onChange={(e) => setTimezoneDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void persistTimezone();
+                }}
+                disabled={timezoneSaving}
+                aria-label={t('setup.server.rowTimezone')}
+              />
+              <datalist id="setup-timezones">
+                {TIMEZONES.map((zone) => (
+                  <option key={zone} value={zone} />
+                ))}
+              </datalist>
+              <button
+                type="button"
+                className="setup-btn"
+                onClick={() => void persistTimezone()}
+                disabled={timezoneSaving || !timezoneDraft.trim() || timezoneDraft.trim() === status?.timezone}
+              >
+                {timezoneSaving ? t('setup.server.timezoneSaving') : t('setup.server.timezoneSave')}
+              </button>
+              <span className="setup-timezone__hint">
+                {standalone ? t('setup.server.timezoneHint') : t('setup.server.timezoneHintLoxone')}
+              </span>
             </div>
           </section>
 
@@ -1262,6 +1343,43 @@ export default function SetupView(): JSX.Element {
                   >
                     {restarting ? t('setup.server.restarting') : t('setup.server.restart')}
                   </button>
+                </div>
+              </div>
+
+              <div className="setup-row">
+                <div className="setup-row__info">
+                  <div className="setup-row__label">{t('setup.backup.label')}</div>
+                  <div className="setup-row__desc">{t('setup.backup.desc')}</div>
+                  <div className="setup-row__desc">{t('setup.backup.warning')}</div>
+                </div>
+                <div className="setup-row__control">
+                  <button
+                    type="button"
+                    className="setup-btn"
+                    disabled={backupBusy !== null}
+                    onClick={() => void handleCreateBackup()}
+                  >
+                    {backupBusy === 'create' ? t('setup.backup.creating') : t('setup.backup.create')}
+                  </button>
+                  <button
+                    type="button"
+                    className="setup-btn"
+                    disabled={backupBusy !== null}
+                    onClick={() => backupInputRef.current?.click()}
+                  >
+                    {backupBusy === 'restore' ? t('setup.backup.restoring') : t('setup.backup.restore')}
+                  </button>
+                  <input
+                    ref={backupInputRef}
+                    type="file"
+                    accept=".gz,application/gzip"
+                    style={{ display: 'none' }}
+                    onChange={(event) => {
+                      const file = event.target.files?.[0] ?? null;
+                      event.target.value = '';
+                      void handleRestoreBackup(file);
+                    }}
+                  />
                 </div>
               </div>
 
@@ -2178,14 +2296,6 @@ export default function SetupView(): JSX.Element {
                       <span className="setup-component-row__versions">
                         <strong>v{row.installed}</strong> → v{row.latest}
                       </span>
-                      <button
-                        type="button"
-                        className="setup-btn setup-btn--primary"
-                        disabled={Boolean(componentUpdatingByName[row.name])}
-                        onClick={() => void handleComponentUpdate(row.name, row.latest)}
-                      >
-                        {componentUpdatingByName[row.name] ? t('setup.updates.updating') : t('setup.updates.update')}
-                      </button>
                     </div>
                   ))}
               </div>

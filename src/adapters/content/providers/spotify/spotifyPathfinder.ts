@@ -36,6 +36,8 @@ export interface SessionTokens {
 /** Anything that can produce a pair of tokens for a request. */
 export interface PathfinderSession {
   getTokens(): Promise<SessionTokens>;
+  /** Forget what `getTokens` has cached, after Spotify rejected it. */
+  invalidate?(): void;
 }
 
 // Accept-Language for pathfinder requests, so Spotify localizes content names
@@ -64,6 +66,14 @@ async function getTokens(session: PathfinderSession): Promise<SessionTokens | nu
   } catch (error) {
     log.warn('getTokens failed', { message: error instanceof Error ? error.message : String(error) });
     return null;
+  }
+}
+
+/** Drop rejected tokens, unless a parallel query has replaced them already. */
+function dropTokens(session: PathfinderSession, rejected: SessionTokens): void {
+  if (tokenCache.get(session)?.tokens === rejected) {
+    tokenCache.delete(session);
+    session.invalidate?.();
   }
 }
 
@@ -166,19 +176,21 @@ async function getHash(operationName: string, force: boolean): Promise<string | 
 /**
  * Run a persisted pathfinder query and return its `data` node, or null on
  * failure. Re-scrapes hashes once on PersistedQueryNotFound (stale after a
- * Spotify deploy).
+ * Spotify deploy), and mints new tokens once when Spotify answers 401.
  */
 async function query<T = unknown>(
   session: PathfinderSession,
   operationName: string,
   variables: Record<string, unknown>,
 ): Promise<T | null> {
-  const tokens = await getTokens(session);
-  if (!tokens) {
-    return null;
-  }
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const hash = await getHash(operationName, attempt > 0);
+  let tokens = await getTokens(session);
+  let hashStale = false;
+  let tokensRenewed = false;
+  for (;;) {
+    if (!tokens) {
+      return null;
+    }
+    const hash = await getHash(operationName, hashStale);
     if (!hash) {
       return null;
     }
@@ -198,6 +210,13 @@ async function query<T = unknown>(
         },
         signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
       });
+      if (res.status === 401 && !tokensRenewed) {
+        log.info('pathfinder tokens rejected; minting new ones', { operationName });
+        tokensRenewed = true;
+        dropTokens(session, tokens);
+        tokens = await getTokens(session);
+        continue;
+      }
       body = await res.text();
     } catch (error) {
       log.warn('pathfinder request failed', {
@@ -212,8 +231,9 @@ async function query<T = unknown>(
     } catch {
       return null;
     }
-    if (json.errors?.some((e) => e.message === 'PersistedQueryNotFound') && attempt === 0) {
+    if (json.errors?.some((e) => e.message === 'PersistedQueryNotFound') && !hashStale) {
       log.info('pathfinder hash stale; re-scraping', { operationName });
+      hashStale = true;
       continue;
     }
     if (json.errors?.length) {
@@ -222,7 +242,6 @@ async function query<T = unknown>(
     }
     return json.data ?? null;
   }
-  return null;
 }
 
 // --- shared shapes (only fields we read) ---
